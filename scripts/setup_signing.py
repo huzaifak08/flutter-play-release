@@ -15,6 +15,8 @@ Steps (each one is skipped if already done):
   4. Makes sure key.properties and *.jks are git-ignored.
   5. Backs up the keystore and its credentials to the vault folder
      (default ~/play-release-vault/<applicationId>/), outside the repo.
+  6. For a newly generated keystore, prints a NEXT: line. Claude then backs the
+     keystore up to Google Drive → "Key Stores" (SKILL.md Phase 3b).
 
 Never prints the password. It lives in key.properties and the vault only.
 """
@@ -210,6 +212,7 @@ def main() -> None:
     keystore = app_dir / "upload-keystore.jks"
     props = android / "key.properties"
     password = None
+    created = False
 
     if props.exists():
         print("key.properties: exists, keeping it")
@@ -233,6 +236,7 @@ def main() -> None:
                         "-storepass", password, "-keypass", password, "-dname", dname],
                        check=True, capture_output=True)
         print(f"keystore: generated {keystore.relative_to(root)} ({dname})")
+        created = True
         props.write_text(
             "# Local release signing - DO NOT COMMIT (git-ignored).\n"
             "# storeFile is relative to android/app/.\n"
@@ -258,6 +262,9 @@ def main() -> None:
         f"Key password: {password}\nBacked up: {dt.date.today().isoformat()}\n",
         encoding="utf-8")
     print(f"vault: keystore + credentials backed up to {vault}")
+    if created:
+        print("NEXT: new keystore - back it up to Google Drive (SKILL.md Phase 3b): "
+              f'python keystore_drive_info.py "{root}" --app-name "{a.app_name}"')
 
 
 if __name__ == "__main__":

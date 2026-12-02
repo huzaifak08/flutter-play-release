@@ -1,6 +1,6 @@
 ---
 name: flutter-play-release
-description: Take a tested Flutter app all the way to Google Play. Covers package rename, upload keystore and signing, release build, GitHub Actions CI/CD that uploads to Play, store listing text, icon, feature graphic, phone and foldable screenshots, privacy policy, Play Console form answers, GitHub secrets, Play API listing upload, commit and push, and an emailed release report. Use when the user says the app works and asks to "prepare the app for release", "get it ready for the Play Store", "publish to Play", or similar, including for client apps on the client's Play account.
+description: Take a tested Flutter app all the way to Google Play. Covers package rename, upload keystore and signing (backed up to Google Drive → Key Stores when connected), release build, GitHub Actions CI/CD that uploads to Play, store listing text, icon, feature graphic, phone and foldable screenshots, privacy policy, Play Console form answers, GitHub secrets, Play API listing upload, commit and push, and an emailed release report. Use when the user says the app works and asks to "prepare the app for release", "get it ready for the Play Store", "publish to Play", or similar, including for client apps on the client's Play account.
 ---
 
 # Flutter → Google Play release, end to end
@@ -25,7 +25,8 @@ then `python`). Use `-I` when running a script from inside a downloaded folder.
   options you worked out (detected package name, emails, key files). The user can
   always type their own answer.
 - **Never print secrets**: keystore passwords, app passwords, private keys or tokens.
-  They live only in git-ignored files and the vault.
+  They live only in git-ignored files, the vault, and the Google Drive backup file
+  name (Phase 3b, by the user's choice).
 - **Never generate a new keystore for an app that's already on Play.** An update must
   be signed with the existing upload key. Ask the user for it.
 - **Check every claim against the code** before it goes in the listing, privacy
@@ -109,6 +110,45 @@ needs to be added in Firebase and the config regenerated
   run the same script. It keeps an existing keystore and key.properties.
 - If R8 breaks the release build (missing classes, reflection crashes), add keep
   rules in `android/app/proguard-rules.pro`. As a last resort, rerun with `--no-minify`.
+
+### Phase 3b — Back up the keystore to Google Drive (required whenever a keystore is created)
+
+Do this every time `setup_signing.py` prints `keystore: generated`. Also offer it
+when the user supplied an existing client keystore that isn't in Drive yet.
+
+1. **Is Google Drive connected?** Run ToolSearch for `google drive`. You need the
+   Drive `search_files` and `create_file` tools (e.g.
+   `mcp__claude_ai_Google_Drive__search_files` / `__create_file`).
+   - **Not connected:** tell the user, plainly, that it's good to connect Google
+     Drive to Claude (claude.ai → Settings → Connectors → Google Drive) so every
+     new keystore is backed up automatically. Until then, they should save the
+     keystore somewhere safe by hand. Give the local path and the vault copy in
+     `~/play-release-vault/<package>/`. Then continue with the release.
+2. **Get the upload details:**
+   `python $SKILL/scripts/keystore_drive_info.py . --app-name "<App name>"`.
+   It prints JSON with `title`, `contentMimeType` and `base64Content`. The title
+   follows the user's required format, `<app_name>_<keyAlias>_<storeFile>_<keyPassword>`,
+   for example `Tippora_upload_upload-keystore.jks_<password>`. It contains the
+   password, so use it only in the Drive call. Never repeat it in chat, commits or
+   other files.
+3. **Find or create the folder.** `search_files` with
+   `title = 'Key Stores' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`.
+   Use the folder it returns. If there are several, prefer the one owned by the
+   user in My Drive. If there are none, `create_file` with
+   `title: "Key Stores"`, `contentMimeType: "application/vnd.google-apps.folder"`.
+4. **Skip duplicates.** `search_files` with `parentId = '<folderId>' and title = '<title>'`.
+   If it's already there, report that and stop.
+5. **Upload.** `create_file` with:
+   - `title`: the title from step 2
+   - `parentId`: the folder ID
+   - `base64Content`: the `sha256:<hex>:<path>` file reference from step 2. Pass
+     it exactly as printed; the connector reads the file itself, so never paste
+     base64 yourself.
+   - `contentMimeType: "application/octet-stream"`, `disableConversionToGoogleType: true`
+6. **Confirm** the returned file's size matches `size_bytes`, then tell the user it's
+   in Drive → Key Stores, giving the file's view URL but not its title.
+7. Tick "Keystore backed up to Google Drive" in `.release/progress.md` (or "Drive not
+   connected — user told to back up manually").
 
 ## Phase 4 — Build and verify
 

@@ -90,8 +90,13 @@ project and picks up from the first unfinished step.
 
 ### For each client
 
-- Keep `~/play-release-vault/` backed up (cloud drive, external disk). It holds
-  every client's upload key and passwords, and it's the only copy.
+- **Connect Google Drive to Claude** (claude.ai → Settings → Connectors). Then
+  every new keystore is uploaded automatically to a **Key Stores** folder in your
+  Drive, named `<app_name>_<keyAlias>_<storeFile>_<keyPassword>`, e.g.
+  `Tippora_upload_upload-keystore.jks_<password>`. The folder is created if it
+  doesn't exist. Without Drive, Claude reminds you to save the key yourself.
+- Also keep `~/play-release-vault/` backed up (cloud drive, external disk). It
+  holds every client's upload key and passwords.
 - Each client's Play account needs its own service account JSON. Name the files
   so you can tell them apart, e.g. `clientname-play.json`.
 - Never let Claude generate a new keystore for an app that's already on Play.
@@ -113,6 +118,7 @@ project and picks up from the first unfinished step.
 
 | Path | What |
 |---|---|
+| Google Drive → `Key Stores/` | every new keystore, named `<app_name>_<keyAlias>_<storeFile>_<keyPassword>` (when Drive is connected) |
 | `~/play-release-vault/<package>/` | **backup of every client's keystore and passwords. Back this folder up.** |
 | `~/.play-release/gmail.env` | your Gmail address and app password for the release report email |
 
@@ -122,6 +128,7 @@ project and picks up from the first unfinished step.
 |---|---|
 | `rename_package.py` | change the app ID on Android, iOS, macOS and Linux (`--dry-run` first) |
 | `setup_signing.py` | keystore, key.properties, Gradle signing, vault backup |
+| `keystore_drive_info.py` | Drive file name and upload reference for the Google Drive keystore backup |
 | `install_ci.py` | GitHub Actions workflow + RELEASING.md (`--version-offset` for apps already on Play) |
 | `compose_store_assets.py` | icon, feature graphic, captioned and foldable screenshots, checked against Play's rules |
 | `play_api.py check/upload` | check service-account access (with exact fixes) and upload the listing |
