@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""Bump the Flutter build number and email a Play Store release report.
+
+Standard library only (smtplib + email). Reads credentials from ~/.play-release/gmail.env, then `.env` in the
+project (current directory), then real environment variables:
+
+    GMAIL_SENDER, GMAIL_APP_PASSWORD, REPORT_RECIPIENT
+
+Typical use:
+    python scripts/send_release_email.py --build --screenshots 2
+    python scripts/send_release_email.py --dry-run      # preview, no changes
+    python scripts/send_release_email.py --no-bump      # resend after a failure
+
+Store assets are picked up from `store/android/` (PNG only):
+    512x512 PNG    -> Play Store app icon
+    1024x500 PNG   -> feature graphic
+    store/android/phone/*.png -> phone screenshots (ADB captures land here)
+    store/android/foldable/*.png -> foldable screenshots
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import mimetypes
+import os
+import re
+import shutil
+import smtplib
+import ssl
+import struct
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.message import EmailMessage
+from pathlib import Path
+from typing import NoReturn
+
+# Windows consoles default to cp1252; keep non-ASCII output (→, ×) from crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+# The Flutter project is the current directory (or PLAY_RELEASE_PROJECT).
+ROOT = Path(os.environ.get("PLAY_RELEASE_PROJECT") or os.getcwd()).resolve()
+# Gmail settings shared by every project; a project .env overrides it.
+GLOBAL_ENV = Path.home() / ".play-release" / "gmail.env"
+PUBSPEC = ROOT / "pubspec.yaml"
+ANDROID_APP = ROOT / "android" / "app"
+STORE_DIR = ROOT / "store" / "android"
+SCREENSHOT_DIR = STORE_DIR / "phone"
+FOLDABLE_DIR = STORE_DIR / "foldable"
+AAB_PATH = ROOT / "build" / "app" / "outputs" / "bundle" / "release" / "app-release.aab"
+PREVIEW_PATH = ROOT / "build" / "release_report_preview.html"
+LISTING_PATH = STORE_DIR / "listing.json"
+
+# Play Console character limits for listing text fields.
+PLAY_LIMITS = {
+    "app_name": ("App name", 30),
+    "short_description": ("Short description", 80),
+    "full_description": ("Full description", 4000),
+    "release_notes": ("Release notes", 500),
+}
+LISTING_REQUIRED = ("app_name", "category", "contact_email", "short_description",
+                    "full_description")
+
+MB = 1024 * 1024
+AAB_LIMIT = 20 * MB
+# Gmail rejects messages over 25 MB *after* base64 encoding (~+33%),
+# so the raw attachment budget has to stay well below that.
+TOTAL_ATTACHMENT_BUDGET = 18 * MB
+
+SMTP_HOST = "smtp.gmail.com"
+SMTP_STARTTLS_PORT = 587
+SMTP_SSL_PORT = 465
+SMTP_TIMEOUT = 30
+ADB_SCREENSHOT_PREFIX = "adb_"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+
+def info(msg: str) -> None:
+    print(f"[release] {msg}")
+
+
+def fail(msg: str) -> NoReturn:
+    print(f"[release] ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, **kwargs)
+
+
+def human_size(num_bytes: int) -> str:
+    return f"{num_bytes / MB:.1f} MB" if num_bytes >= MB else f"{num_bytes / 1024:.0f} KB"
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+
+def load_env(path: Path) -> dict[str, str]:
+    """Minimal .env parser: KEY=VALUE lines, # comments, optional quotes."""
+    values: dict[str, str] = {}
+    for source in (GLOBAL_ENV, path):
+        if not source.exists():
+            continue
+        for raw in source.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"').strip("'")
+    for key in ("GMAIL_SENDER", "GMAIL_APP_PASSWORD", "REPORT_RECIPIENT"):
+        if os.environ.get(key):
+            values[key] = os.environ[key]
+    return values
+
+
+# --------------------------------------------------------------------------- #
+# Project metadata
+# --------------------------------------------------------------------------- #
+
+def read_package_name() -> str:
+    pattern = re.compile(r"""applicationId\s*=?\s*["']([^"']+)["']""")
+    for name in ("build.gradle.kts", "build.gradle"):
+        gradle = ANDROID_APP / name
+        if gradle.exists():
+            match = pattern.search(gradle.read_text(encoding="utf-8"))
+            if match:
+                return match.group(1)
+    fail("Could not find applicationId in android/app/build.gradle(.kts).")
+
+
+def read_app_name() -> str:
+    manifest = ANDROID_APP / "src" / "main" / "AndroidManifest.xml"
+    if manifest.exists():
+        match = re.search(r'android:label="([^"]+)"', manifest.read_text(encoding="utf-8"))
+        if match and not match.group(1).startswith("@"):
+            return match.group(1)
+    match = re.search(r"^name:\s*(\S+)", PUBSPEC.read_text(encoding="utf-8"), re.M)
+    return match.group(1) if match else "Flutter app"
+
+
+def uses_debug_signing() -> bool:
+    """True when release builds would fall back to the debug key.
+
+    build.gradle.kts signs with the upload key from android/key.properties (or
+    ANDROID_KEYSTORE_PATH in CI) and only falls back to debug when neither exists.
+    """
+    if os.environ.get("ANDROID_KEYSTORE_PATH"):
+        return False
+    props = ROOT / "android" / "key.properties"
+    if not props.exists():
+        return True
+    match = re.search(r"^storeFile=(.+)$", props.read_text(encoding="utf-8"), re.M)
+    return not (match and (ANDROID_APP / match.group(1).strip()).exists())
+
+
+# --------------------------------------------------------------------------- #
+# Version bump
+# --------------------------------------------------------------------------- #
+
+VERSION_RE = re.compile(r"^(version:[ \t]*)(\d+\.\d+\.\d+)(?:\+(\d+))?([ \t]*)(\r?)$", re.M)
+
+
+@dataclass
+class VersionChange:
+    previous: str
+    new: str
+
+    @property
+    def previous_build(self) -> str:
+        return self.previous.partition("+")[2] or "0"
+
+    @property
+    def new_build(self) -> str:
+        return self.new.partition("+")[2]
+
+
+def bump_build_number(*, write: bool, bump: bool) -> VersionChange:
+    # newline="" preserves the file's original line endings on Windows.
+    with PUBSPEC.open(encoding="utf-8", newline="") as fh:
+        text = fh.read()
+
+    match = VERSION_RE.search(text)
+    if not match:
+        fail("No `version: x.y.z+n` line found in pubspec.yaml.")
+
+    prefix, name, build, trailing, cr = match.groups()
+    current_build = int(build or 0)
+    current = f"{name}+{current_build}"
+
+    if not bump:
+        # Report the existing bump (used when resending after a failure).
+        return VersionChange(previous=f"{name}+{max(current_build - 1, 0)}", new=current)
+
+    new = f"{name}+{current_build + 1}"
+    if write:
+        updated = text[: match.start()] + f"{prefix}{new}{trailing}{cr}" + text[match.end():]
+        with PUBSPEC.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
+        info(f"pubspec.yaml version bumped: {current} -> {new}")
+    else:
+        info(f"[dry-run] would bump version: {current} -> {new}")
+    return VersionChange(previous=current, new=new)
+
+
+# --------------------------------------------------------------------------- #
+# Build
+# --------------------------------------------------------------------------- #
+
+def build_app_bundle() -> None:
+    flutter = shutil.which("flutter")
+    if not flutter:
+        fail("`flutter` not found on PATH; cannot build the app bundle.")
+    info("Building release app bundle (this can take a few minutes)...")
+    result = subprocess.run([flutter, "build", "appbundle", "--release"], cwd=ROOT)
+    if result.returncode != 0:
+        fail("`flutter build appbundle` failed. pubspec.yaml is already bumped; "
+             "fix the build, then rerun with --no-bump.")
+
+
+# --------------------------------------------------------------------------- #
+# ADB screenshots
+# --------------------------------------------------------------------------- #
+
+def _sdk_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        if os.environ.get(var):
+            dirs.append(Path(os.environ[var]))
+    local_props = ROOT / "android" / "local.properties"
+    if local_props.exists():
+        match = re.search(r"^sdk\.dir=(.+)$", local_props.read_text(encoding="utf-8"), re.M)
+        if match:
+            dirs.append(Path(match.group(1).strip().replace("\\\\", "\\").replace("\\:", ":")))
+    if os.environ.get("LOCALAPPDATA"):
+        dirs.append(Path(os.environ["LOCALAPPDATA"]) / "Android" / "Sdk")
+    dirs.append(Path.home() / "Library" / "Android" / "sdk")  # macOS default
+    dirs.append(Path.home() / "Android" / "Sdk")  # Linux default
+    return dirs
+
+
+def find_adb() -> str | None:
+    if found := shutil.which("adb"):
+        return found
+    exe = "adb.exe" if os.name == "nt" else "adb"
+    for sdk in _sdk_dirs():
+        candidate = sdk / "platform-tools" / exe
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def connected_device(adb: str) -> str | None:
+    result = run([adb, "devices"], text=True)
+    for line in result.stdout.splitlines()[1:]:
+        serial, _, state = line.partition("\t")
+        if state.strip() == "device":
+            return serial.strip()
+    return None
+
+
+def capture_screenshots(package: str, count: int, interval: float) -> list[Path]:
+    adb = find_adb()
+    if not adb:
+        info("adb not found; skipping screenshots.")
+        return []
+    serial = connected_device(adb)
+    if not serial:
+        info("No authorised ADB device connected; skipping screenshots.")
+        return []
+
+    info(f"Capturing {count} screenshot(s) from device {serial}...")
+    SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    # Replace only the screenshots this script created earlier.
+    for old in SCREENSHOT_DIR.glob(f"{ADB_SCREENSHOT_PREFIX}*.png"):
+        old.unlink()
+
+    run([adb, "-s", serial, "shell", "monkey", "-p", package,
+         "-c", "android.intent.category.LAUNCHER", "1"])
+    time.sleep(3)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    captured: list[Path] = []
+    for index in range(1, count + 1):
+        if index > 1:
+            info(f"  Next screenshot in {interval:.0f}s - change the screen on the phone now.")
+            time.sleep(interval)
+        result = run([adb, "-s", serial, "exec-out", "screencap", "-p"])
+        if result.returncode != 0 or not result.stdout.startswith(PNG_SIGNATURE):
+            info(f"  Screenshot {index} failed: {result.stderr.decode(errors='ignore').strip()}")
+            continue
+        path = SCREENSHOT_DIR / f"{ADB_SCREENSHOT_PREFIX}{stamp}_{index}.png"
+        path.write_bytes(result.stdout)
+        captured.append(path)
+        info(f"  Saved {path.relative_to(ROOT)}")
+    return captured
+
+
+# --------------------------------------------------------------------------- #
+# Attachments
+# --------------------------------------------------------------------------- #
+
+def png_size(path: Path) -> tuple[int, int] | None:
+    with path.open("rb") as fh:
+        header = fh.read(24)
+    if len(header) < 24 or not header.startswith(PNG_SIGNATURE) or header[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", header[16:24])
+
+
+@dataclass
+class Attachments:
+    icon: Path | None = None
+    feature_graphic: Path | None = None
+    screenshots: list[Path] = field(default_factory=list)
+    foldable: list[Path] = field(default_factory=list)
+    aab: Path | None = None
+    attached: list[tuple[Path, str]] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
+
+
+def collect_attachments() -> Attachments:
+    found = Attachments()
+
+    if STORE_DIR.exists():
+        for png in sorted(STORE_DIR.glob("*.png")):
+            size = png_size(png)
+            if size == (512, 512) and not found.icon:
+                found.icon = png
+            elif size == (1024, 500) and not found.feature_graphic:
+                found.feature_graphic = png
+    if SCREENSHOT_DIR.exists():
+        found.screenshots = sorted(p for p in SCREENSHOT_DIR.glob("*.png") if png_size(p))
+    if FOLDABLE_DIR.exists():
+        found.foldable = sorted(p for p in FOLDABLE_DIR.glob("*.png") if png_size(p))
+
+    candidates: list[tuple[Path, str]] = []
+    if found.icon:
+        candidates.append((found.icon, "App icon 512x512"))
+    if found.feature_graphic:
+        candidates.append((found.feature_graphic, "Feature graphic 1024x500"))
+    candidates += [(p, "Phone screenshot") for p in found.screenshots]
+    candidates += [(p, "Foldable screenshot") for p in found.foldable]
+
+    if AAB_PATH.exists():
+        aab_size = AAB_PATH.stat().st_size
+        if aab_size < AAB_LIMIT:
+            found.aab = AAB_PATH
+            candidates.append((AAB_PATH, "Release app bundle"))
+        else:
+            found.skipped.append((AAB_PATH.name, f"{human_size(aab_size)} exceeds 20 MB limit"))
+
+    used = 0
+    for path, label in candidates:
+        size = path.stat().st_size
+        if used + size > TOTAL_ATTACHMENT_BUDGET:
+            found.skipped.append((path.name, f"{human_size(size)} would exceed Gmail's size limit"))
+            continue
+        used += size
+        found.attached.append((path, label))
+    return found
+
+
+# --------------------------------------------------------------------------- #
+# Git changelog
+# --------------------------------------------------------------------------- #
+
+def git_changelog(limit: int = 20) -> tuple[str, list[str]]:
+    if not shutil.which("git"):
+        return "git not installed", []
+    if run(["git", "rev-parse", "--is-inside-work-tree"]).returncode != 0:
+        return "Project is not a git repository", []
+
+    tag_result = run(["git", "describe", "--tags", "--abbrev=0"], text=True)
+    tag = tag_result.stdout.strip() if tag_result.returncode == 0 else ""
+    revision = [f"{tag}..HEAD"] if tag else ["-n", str(limit)]
+    log = run(["git", "log", "--date=short", "--pretty=format:%h  %s  (%an, %ad)", *revision],
+              text=True, encoding="utf-8")
+    commits = [line for line in log.stdout.splitlines() if line.strip()]
+    title = f"Commits since {tag}" if tag else f"Last {len(commits)} commit(s)"
+    return title, commits
+
+
+# --------------------------------------------------------------------------- #
+# Store listing
+# --------------------------------------------------------------------------- #
+
+def load_listing() -> dict | None:
+    if not LISTING_PATH.exists():
+        return None
+    try:
+        listing = json.loads(LISTING_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        fail(f"{LISTING_PATH.relative_to(ROOT)} is not valid JSON: {exc}")
+    if not isinstance(listing, dict):
+        fail(f"{LISTING_PATH.relative_to(ROOT)} must contain a JSON object.")
+    return listing
+
+
+def listing_issues(listing: dict) -> dict[str, str]:
+    """Field -> problem, for missing required fields and Play limit overruns."""
+    issues: dict[str, str] = {}
+    for key in LISTING_REQUIRED:
+        if not str(listing.get(key, "")).strip():
+            issues[key] = "missing"
+    for key, (label, limit) in PLAY_LIMITS.items():
+        length = len(listing.get(key) or "")
+        if length > limit:
+            issues[key] = f"{label} is {length}/{limit} characters; Play Console will reject it"
+    return issues
+
+
+def listing_consistency_warnings(listing: dict, package: str, app_name: str) -> list[str]:
+    warnings = []
+    if listing.get("package_name") and listing["package_name"] != package:
+        warnings.append(f"listing.json package_name '{listing['package_name']}' does not match "
+                        f"applicationId '{package}'.")
+    if listing.get("app_name") and app_name.lower() not in listing["app_name"].lower():
+        warnings.append(f"listing.json app_name '{listing['app_name']}' does not match the "
+                        f"launcher label '{app_name}'.")
+    return warnings
+
+
+# --------------------------------------------------------------------------- #
+# Email
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Report:
+    app_name: str
+    package: str
+    version: VersionChange
+    changelog_title: str
+    commits: list[str]
+    files: Attachments
+    warnings: list[str]
+    aab_stale: bool
+    listing: dict | None = None
+
+    @property
+    def issues(self) -> dict[str, str]:
+        return listing_issues(self.listing) if self.listing else {}
+
+    def checklist(self) -> list[tuple[bool | None, str]]:
+        """(done?, text). None means a manual step that cannot be verified."""
+        f = self.files
+        listing_ok = None if not self.listing else not (
+            set(self.issues) & {"app_name", "category", "contact_email",
+                                "short_description", "full_description"})
+        notes_ok = None if not self.listing else (
+            bool(self.listing.get("release_notes")) and "release_notes" not in self.issues)
+        return [
+            (f.aab is not None and not self.aab_stale,
+             f"Upload app-release.aab with versionCode {self.version.new_build}"),
+            (not uses_debug_signing(), "Bundle signed with your upload key (not the debug key)"),
+            (f.icon is not None, "512x512 PNG app icon"),
+            (f.feature_graphic is not None, "1024x500 feature graphic"),
+            (len(f.screenshots) >= 2, f"At least 2 phone screenshots ({len(f.screenshots)} found)"),
+            (len(f.foldable) >= 3, f"Foldable screenshots: 1:1, 4:3 unfolded + 10:16 folded ({len(f.foldable)} found)"),
+            (notes_ok, "Release notes (\"What's new\") ready, within 500 characters"),
+            (listing_ok, "Store listing: title, short + full description, category, contact email"),
+            (None if not self.listing else bool(self.listing.get("privacy_policy_url")),
+             "Privacy policy URL" + (f": {self.listing['privacy_policy_url']}"
+                                     if self.listing and self.listing.get("privacy_policy_url") else "")),
+            (None, "App content: Data safety, content rating, target audience"),
+            (None if not self.listing else bool(self.listing.get("release_track")),
+             f"Release track selected: {self.listing['release_track']}"
+             if self.listing and self.listing.get("release_track")
+             else "Choose track (internal / closed / production)"),
+            (None, "Review and roll out"),
+        ]
+
+
+def render_text(r: Report) -> str:
+    marks = {True: "[x]", False: "[ ]", None: "[ ]"}
+    lines = [
+        f"Release report - {r.app_name}",
+        "=" * 40,
+        f"App name:      {r.app_name}",
+        f"Package name:  {r.package}",
+        f"Version:       {r.version.previous} -> {r.version.new}",
+        f"Build number:  {r.version.previous_build} -> {r.version.new_build}",
+        "",
+    ]
+    if r.warnings:
+        lines += ["WARNINGS", *[f"  ! {w}" for w in r.warnings], ""]
+    lines += [r.changelog_title, *([f"  - {c}" for c in r.commits] or ["  (none)"]), ""]
+    lines += ["Attachments", *([f"  - {p.name} ({label}, {human_size(p.stat().st_size)})"
+                                for p, label in r.files.attached] or ["  (none)"])]
+    if r.files.skipped:
+        lines += ["Not attached", *[f"  - {name}: {why}" for name, why in r.files.skipped]]
+    lines += listing_text(r)
+    lines += ["", "Play Console upload checklist",
+              *[f"  {marks[done]} {text}" for done, text in r.checklist()]]
+    return "\n".join(lines) + "\n"
+
+
+def _count_label(key: str, text: str) -> str:
+    _, limit = PLAY_LIMITS[key]
+    over = " - OVER LIMIT" if len(text) > limit else ""
+    return f"{len(text)}/{limit} chars{over}"
+
+
+def listing_text(r: Report) -> list[str]:
+    if not r.listing:
+        return []
+    l = r.listing
+    lines = ["", "Store listing (store/android/listing.json)",
+             f"  Title:          {l.get('app_name', '')}  ({_count_label('app_name', l.get('app_name', ''))})",
+             f"  Category:       {l.get('category', '')}",
+             f"  Tags:           {', '.join(l.get('tags') or [])}",
+             f"  Contact email:  {l.get('contact_email', '')}",
+             f"  Privacy policy: {l.get('privacy_policy_url') or '(not set)'}",
+             f"  Release track:  {l.get('release_track') or '(not chosen)'}"]
+    for key in ("short_description", "full_description", "release_notes"):
+        text = l.get(key) or ""
+        lines += ["", f"  {PLAY_LIMITS[key][0]} ({_count_label(key, text)}):",
+                  *[f"    {line}" for line in text.splitlines() or ["(empty)"]]]
+    return lines
+
+
+def listing_html(r: Report, section: str) -> str:
+    if not r.listing:
+        return ""
+    e, l = html.escape, r.listing
+
+    def row(label: str, value: str) -> str:
+        return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280;vertical-align:top">'
+                f'{e(label)}</td><td style="padding:6px 0">{value}</td></tr>')
+
+    def counter(key: str, text: str) -> str:
+        _, limit = PLAY_LIMITS[key]
+        color = "#dc2626" if len(text) > limit else "#6b7280"
+        return f'<span style="color:{color};font-weight:400;font-size:12px">{len(text)} / {limit}</span>'
+
+    tags = " ".join(f'<span style="display:inline-block;background:#ede9fe;color:#5b21b6;'
+                    f'border-radius:999px;padding:2px 10px;margin:2px 4px 2px 0;font-size:12px">'
+                    f'{e(t)}</span>' for t in l.get("tags") or [])
+    policy_url = l.get("privacy_policy_url") or ""
+    privacy = (f'<a href="{e(policy_url)}" style="color:#5b21b6">{e(policy_url)}</a>'
+               if policy_url else "(not set)")
+    track_name = l.get("release_track") or ""
+    track = (f'<span style="display:inline-block;background:#dcfce7;color:#166534;'
+             f'border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600">'
+             f'{e(track_name)}</span>' if track_name else "(not chosen)")
+    title = l.get("app_name", "")
+    title_cell = "<b>" + e(title) + "</b> &nbsp;" + counter("app_name", title)
+    blocks = ""
+    for key in ("short_description", "full_description", "release_notes"):
+        text = l.get(key) or ""
+        blocks += (f'<p style="margin:16px 0 6px;font-weight:600;font-size:14px">'
+                   f'{e(PLAY_LIMITS[key][0])} &nbsp;{counter(key, text)}</p>'
+                   f'<div style="white-space:pre-wrap;background:#f9fafb;border:1px solid #e5e7eb;'
+                   f'border-radius:8px;padding:12px 14px;font-size:14px;line-height:1.5">'
+                   f'{e(text) or "(empty)"}</div>')
+    return (f'<h3 {section}>Store listing</h3>'
+            f'<table style="border-collapse:collapse;font-size:14px">'
+            f'{row("Title", title_cell)}'
+            f'{row("Category", e(l.get("category", "")))}'
+            f'{row("Tags", tags or "(none)")}'
+            f'{row("Contact email", e(l.get("contact_email", "")))}'
+            f'{row("Privacy policy", privacy)}'
+            f'{row("Release track", track)}'
+            f'</table>{blocks}')
+
+
+def render_html(r: Report) -> str:
+    e = html.escape
+    icon = {True: ("&#10003;", "#16a34a"), False: ("&#10007;", "#dc2626"), None: ("&#9675;", "#9ca3af")}
+
+    def row(label: str, value: str) -> str:
+        return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280">{e(label)}</td>'
+                f'<td style="padding:6px 0;font-weight:600">{value}</td></tr>')
+
+    warnings = "".join(
+        f'<div style="background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:8px;'
+        f'margin:0 0 8px">&#9888; {e(w)}</div>' for w in r.warnings)
+    commits = "".join(f'<li style="margin:4px 0"><code>{e(c)}</code></li>' for c in r.commits) \
+        or "<li>(none)</li>"
+    attached = "".join(f"<li>{e(p.name)} <span style='color:#6b7280'>({e(label)}, "
+                       f"{human_size(p.stat().st_size)})</span></li>"
+                       for p, label in r.files.attached) or "<li>(none)</li>"
+    skipped = ("<p style='margin:12px 0 4px;font-weight:600'>Not attached</p><ul>"
+               + "".join(f"<li>{e(n)}: {e(w)}</li>" for n, w in r.files.skipped) + "</ul>"
+               ) if r.files.skipped else ""
+    checklist = "".join(
+        f'<li style="list-style:none;margin:6px 0"><span style="color:{icon[d][1]};'
+        f'font-weight:700;display:inline-block;width:20px">{icon[d][0]}</span>{e(t)}</li>'
+        for d, t in r.checklist())
+
+    section = 'style="font-size:15px;margin:28px 0 8px;color:#111827"'
+    return f"""<!doctype html>
+<html><body style="margin:0;background:#f3f4f6;font-family:Segoe UI,Roboto,Arial,sans-serif;color:#111827">
+<div style="max-width:640px;margin:24px auto;background:#ffffff;border-radius:16px;overflow:hidden">
+  <div style="background:linear-gradient(135deg,#7c5cff,#22d3ee);background-color:#7c5cff;padding:28px 32px;color:#ffffff">
+    <div style="font-size:12px;letter-spacing:2px;opacity:.85">RELEASE REPORT</div>
+    <div style="font-size:26px;font-weight:700;margin-top:4px">{e(r.app_name)} {e(r.version.new)}</div>
+  </div>
+  <div style="padding:24px 32px 32px">
+    {warnings}
+    <table style="border-collapse:collapse;font-size:14px">
+      {row("App name", e(r.app_name))}
+      {row("Package name", f"<code>{e(r.package)}</code>")}
+      {row("Version", f"{e(r.version.previous)} &rarr; {e(r.version.new)}")}
+      {row("Build number", f"{e(r.version.previous_build)} &rarr; {e(r.version.new_build)}")}
+    </table>
+    <h3 {section}>{e(r.changelog_title)}</h3>
+    <ul style="padding-left:18px;font-size:13px;margin:0">{commits}</ul>
+    <h3 {section}>Attachments</h3>
+    <ul style="padding-left:18px;font-size:14px;margin:0">{attached}</ul>
+    {skipped}
+    {listing_html(r, section)}
+    <h3 {section}>Play Console upload checklist</h3>
+    <ul style="padding-left:0;font-size:14px;margin:0">{checklist}</ul>
+  </div>
+</div>
+<p style="text-align:center;color:#9ca3af;font-size:12px">Generated {datetime.now():%Y-%m-%d %H:%M}</p>
+</body></html>"""
+
+
+def build_message(r: Report, sender: str, recipient: str) -> EmailMessage:
+    msg = EmailMessage()
+    msg["Subject"] = f"[Release] {r.app_name} {r.version.new} ({r.package})"
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg.set_content(render_text(r))
+    msg.add_alternative(render_html(r), subtype="html")
+    for path, _ in r.files.attached:
+        mime, _ = mimetypes.guess_type(path.name)
+        maintype, subtype = (mime or "application/octet-stream").split("/", 1)
+        msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype,
+                           filename=path.name)
+    return msg
+
+
+def _send_starttls(msg: EmailMessage, sender: str, password: str) -> None:
+    with smtplib.SMTP(SMTP_HOST, SMTP_STARTTLS_PORT, timeout=SMTP_TIMEOUT) as smtp:
+        smtp.ehlo()
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
+        smtp.login(sender, password)
+        smtp.send_message(msg)
+
+
+def _send_ssl(msg: EmailMessage, sender: str, password: str) -> None:
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_SSL_PORT,
+                          context=ssl.create_default_context(),
+                          timeout=SMTP_TIMEOUT) as smtp:
+        smtp.login(sender, password)
+        smtp.send_message(msg)
+
+
+def send(msg: EmailMessage, sender: str, app_password: str) -> None:
+    """Send via STARTTLS on 587, falling back to implicit SSL on 465."""
+    # Google displays app passwords in groups ("abcd efgh ..."); drop all whitespace.
+    password = "".join(app_password.split())
+    try:
+        try:
+            _send_starttls(msg, sender, password)
+            info(f"Delivered via {SMTP_HOST}:{SMTP_STARTTLS_PORT} (STARTTLS).")
+        except smtplib.SMTPAuthenticationError:
+            raise  # Same credentials would fail on 465 too.
+        except (smtplib.SMTPException, OSError) as exc:
+            info(f"Port {SMTP_STARTTLS_PORT} failed ({exc}); retrying on {SMTP_SSL_PORT} (SSL)...")
+            _send_ssl(msg, sender, password)
+            info(f"Delivered via {SMTP_HOST}:{SMTP_SSL_PORT} (SSL).")
+    except smtplib.SMTPAuthenticationError:
+        fail("Gmail rejected the login. Check GMAIL_SENDER / GMAIL_APP_PASSWORD in .env "
+             "(must be an App Password, with 2-Step Verification enabled).")
+    except (smtplib.SMTPException, OSError) as exc:
+        fail(f"Sending failed on both ports: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--build", action="store_true",
+                   help="run `flutter build appbundle --release` after bumping")
+    p.add_argument("--screenshots", type=int, default=0, metavar="N",
+                   help="capture N screenshots from a connected ADB device")
+    p.add_argument("--interval", type=float, default=4.0,
+                   help="seconds between screenshots (default 4)")
+    p.add_argument("--no-bump", action="store_true",
+                   help="do not bump; report the current version (use to resend)")
+    p.add_argument("--to", metavar="EMAIL[,EMAIL]",
+                   help="override REPORT_RECIPIENT, e.g. to also send to the client")
+    p.add_argument("--dry-run", action="store_true",
+                   help="change nothing, send nothing; write an HTML preview instead")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    env = load_env(ROOT / ".env")
+    if args.to:
+        env["REPORT_RECIPIENT"] = args.to
+    missing = [k for k in ("GMAIL_SENDER", "GMAIL_APP_PASSWORD", "REPORT_RECIPIENT") if not env.get(k)]
+    if missing and not args.dry_run:
+        fail(f"Missing in .env: {', '.join(missing)}")
+
+    package = read_package_name()
+    app_name = read_app_name()
+    version = bump_build_number(write=not args.dry_run, bump=not args.no_bump)
+
+    warnings: list[str] = []
+    aab_stale = False
+    if args.build and not args.dry_run:
+        build_app_bundle()
+    elif AAB_PATH.exists() and not args.no_bump:
+        aab_stale = True
+        warnings.append(f"The attached bundle was built before this bump (build "
+                        f"{version.previous_build}). Rebuild before uploading.")
+    if uses_debug_signing():
+        warnings.append("Release builds are signed with the DEBUG key. Play Console will reject "
+                        "this bundle - configure an upload keystore in android/app/build.gradle.kts.")
+
+    if args.screenshots > 0:
+        capture_screenshots(package, args.screenshots, args.interval)
+
+    listing = load_listing()
+    if listing:
+        warnings += listing_consistency_warnings(listing, package, app_name)
+        warnings += [f"Store listing: {problem}" if problem != "missing"
+                     else f"Store listing: '{key}' is missing"
+                     for key, problem in listing_issues(listing).items()]
+
+    title, commits = git_changelog()
+    report = Report(app_name, package, version, title, commits, collect_attachments(),
+                    warnings, aab_stale, listing)
+
+    if args.dry_run:
+        PREVIEW_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PREVIEW_PATH.write_text(render_html(report), encoding="utf-8")
+        print(render_text(report))
+        info(f"[dry-run] Nothing sent. HTML preview: {PREVIEW_PATH}")
+        return
+
+    message = build_message(report, env["GMAIL_SENDER"], env["REPORT_RECIPIENT"])
+    info(f"Sending report to {env['REPORT_RECIPIENT']} with "
+         f"{len(report.files.attached)} attachment(s)...")
+    send(message, env["GMAIL_SENDER"], env["GMAIL_APP_PASSWORD"])
+    info(f"Sent. Version {version.previous} -> {version.new}.")
+
+
+if __name__ == "__main__":
+    main()

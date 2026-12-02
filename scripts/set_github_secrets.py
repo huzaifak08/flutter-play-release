@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Set the 5 GitHub Actions secrets the release workflow needs.
+
+    GITHUB_TOKEN=<token> python set_github_secrets.py <project_dir> <service-account.json>
+
+Token: a fine-grained personal access token for the repo with
+"Secrets: Read and write" (or a classic token with `repo`). If GITHUB_TOKEN
+isn't set, it tries `gh auth token`.
+
+Sets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+ANDROID_KEY_PASSWORD (from android/key.properties + the keystore it names) and
+PLAY_SERVICE_ACCOUNT_JSON. Values are encrypted locally with the repo's public
+key (libsodium sealed box) before they're sent, and never printed.
+
+Needs: python -m pip install pynacl requests
+"""
+from __future__ import annotations
+
+import base64
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+# Windows consoles default to cp1252; keep non-ASCII output (→, ×) from crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+try:
+    import requests
+    from nacl import encoding, public
+except ImportError:
+    sys.exit("Missing packages. Install with:  python -m pip install pynacl requests")
+
+
+def repo_slug(root: Path) -> str:
+    url = subprocess.run(["git", "-C", str(root), "remote", "get-url", "origin"],
+                         capture_output=True, text=True).stdout.strip()
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
+    if not m:
+        sys.exit(f"origin isn't a GitHub repo: {url!r}")
+    return m.group(1)
+
+
+def token() -> str:
+    t = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not t and shutil.which("gh"):
+        t = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True).stdout.strip()
+    if not t:
+        sys.exit("No GitHub token. Set GITHUB_TOKEN (fine-grained token with "
+                 "'Secrets: Read and write' on this repo).")
+    return t
+
+
+def read_props(root: Path) -> dict[str, str]:
+    p = root / "android/key.properties"
+    if not p.exists():
+        sys.exit("android/key.properties not found; run setup_signing.py first")
+    props = {}
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    root, key_json = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+    props = read_props(root)
+    keystore = root / "android/app" / props["storeFile"]
+    if not keystore.exists():
+        sys.exit(f"keystore {keystore} not found")
+
+    values = {
+        "ANDROID_KEYSTORE_BASE64": base64.b64encode(keystore.read_bytes()).decode(),
+        "ANDROID_KEYSTORE_PASSWORD": props["storePassword"],
+        "ANDROID_KEY_ALIAS": props["keyAlias"],
+        "ANDROID_KEY_PASSWORD": props["keyPassword"],
+        "PLAY_SERVICE_ACCOUNT_JSON": key_json.read_text(encoding="utf-8"),
+    }
+
+    slug = repo_slug(root)
+    s = requests.Session()
+    s.headers.update({"Authorization": f"Bearer {token()}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "flutter-play-release"})
+    api = f"https://api.github.com/repos/{slug}/actions/secrets"
+    r = s.get(f"{api}/public-key", timeout=30)
+    if r.status_code != 200:
+        sys.exit(f"Can't read the repo public key ({r.status_code}). The token needs "
+                 f"'Secrets: Read and write' on {slug}.")
+    pk = r.json()
+    box = public.SealedBox(public.PublicKey(pk["key"].encode(), encoding.Base64Encoder()))
+
+    for name, value in values.items():
+        enc = base64.b64encode(box.encrypt(value.encode())).decode()
+        r = s.put(f"{api}/{name}", json={"encrypted_value": enc, "key_id": pk["key_id"]}, timeout=30)
+        print(f"{name}: {'set' if r.status_code in (201, 204) else f'FAILED ({r.status_code})'}")
+        if r.status_code not in (201, 204):
+            sys.exit(1)
+    print(f"All 5 secrets set on {slug}")
+
+
+if __name__ == "__main__":
+    main()
