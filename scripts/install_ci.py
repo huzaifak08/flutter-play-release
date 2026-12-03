@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""Install the GitHub Actions Play Store release workflow and RELEASING.md.
+"""Install the GitHub Actions Play Store workflow and everything a Claude cloud
+session (started from the phone) needs to release the app without the laptop.
 
     python install_ci.py <project_dir> --app-name "My App" [--flutter-version 3.x.y]
+        [--version-offset N]
 
 Writes:
-  .github/workflows/android-release.yml   tag v*.*.* -> test, build signed AAB, upload
-                                          (versionCode = GitHub run number + --version-offset)
+  .github/workflows/android-release.yml   commands (commit message or tag) -> test,
+                                          signed AAB, Play upload, GitHub Release,
+                                          email; also status, listing, promote.
+                                          versionCode = run number + --version-offset
+  tool/release/ci.py                      reads the command, writes the ci-status branch
+  tool/release/play_api.py                Play API: status, listing upload, promote
+  tool/release/send_release_email.py      release report email (optional Gmail secrets)
+  tool/cloud/setup.sh                     installs Flutter in a Claude cloud environment
+  CLAUDE.md                               the "Google Play releases" section (added or
+                                          replaced between markers; the rest is kept)
   docs/RELEASING.md                       one-time setup + how to ship
 
 The Flutter version defaults to the one installed locally, so CI builds with
@@ -26,7 +36,24 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
+SCRIPTS = Path(__file__).resolve().parent
+TEMPLATES = SCRIPTS.parent / "templates"
+START, END = "<!-- flutter-play-release:cloud:start -->", "<!-- flutter-play-release:cloud:end -->"
+
+
+def merge_claude_md(path: Path, section: str) -> str:
+    """Add or replace our section in CLAUDE.md, keeping everything else."""
+    if not path.exists():
+        path.write_text(f"# {path.parent.name}\n\n{section}", encoding="utf-8")
+        return "created"
+    text = path.read_text(encoding="utf-8")
+    if START in text and END in text:
+        head, rest = text.split(START, 1)
+        tail = rest.split(END, 1)[1]
+        path.write_text(head + section.rstrip("\n") + tail, encoding="utf-8")
+        return "section replaced"
+    path.write_text(text.rstrip("\n") + "\n\n" + section, encoding="utf-8")
+    return "section added"
 
 
 def local_flutter_version() -> str:
@@ -67,15 +94,31 @@ def main() -> None:
                     .replace("{{APP_NAME}}", a.app_name)
                     .replace("{{VERSION_OFFSET}}", str(a.version_offset)))
 
-    wf = root / ".github/workflows/android-release.yml"
-    wf.parent.mkdir(parents=True, exist_ok=True)
-    wf.write_text(render("android-release.yml"), encoding="utf-8")
-    doc = root / "docs/RELEASING.md"
-    doc.parent.mkdir(parents=True, exist_ok=True)
-    doc.write_text(render("RELEASING.md"), encoding="utf-8")
-    print(f"workflow: {wf.relative_to(root)} (package {package}, Flutter {version}, "
-          f"versionCode = run number + {a.version_offset})")
-    print(f"docs: {doc.relative_to(root)}")
+    def write(rel: str, text: str) -> Path:
+        out = root / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # LF endings even on Windows: workflow and shell files need them.
+        with out.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return out
+
+    write(".github/workflows/android-release.yml", render("android-release.yml"))
+    write("docs/RELEASING.md", render("RELEASING.md"))
+    write("tool/cloud/setup.sh", render("cloud-setup.sh"))
+    for name in ("ci.py", "play_api.py", "send_release_email.py"):
+        write(f"tool/release/{name}", (SCRIPTS / name).read_text(encoding="utf-8"))
+    claude = merge_claude_md(root / "CLAUDE.md", render("CLAUDE-cloud.md"))
+
+    print(f"workflow: .github/workflows/android-release.yml (package {package}, "
+          f"Flutter {version}, versionCode = run number + {a.version_offset})")
+    print("scripts: tool/release/ci.py, play_api.py, send_release_email.py; tool/cloud/setup.sh")
+    print(f"CLAUDE.md: {claude}")
+    print("docs: docs/RELEASING.md")
+    others = sorted(p.name for p in (root / ".github/workflows").glob("*.y*ml")
+                    if p.name != "android-release.yml")
+    if others:
+        print(f"WARNING: other workflows exist ({', '.join(others)}). Check they don't also "
+              f"build or upload to Play on the same tags.")
 
 
 if __name__ == "__main__":

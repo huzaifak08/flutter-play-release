@@ -1,6 +1,6 @@
 ---
 name: flutter-play-release
-description: Take a tested Flutter app all the way to Google Play. Covers package rename, upload keystore and signing (backed up to Google Drive → Key Stores when connected), release build, GitHub Actions CI/CD that uploads to Play, store listing text, icon, feature graphic, phone and foldable screenshots, privacy policy, Play Console form answers, GitHub secrets, Play API listing upload, commit and push, and an emailed release report. Use when the user says the app works and asks to "prepare the app for release", "get it ready for the Play Store", "publish to Play", or similar, including for client apps on the client's Play account.
+description: Take a tested Flutter app all the way to Google Play, then hand it over to Claude cloud sessions so the developer can test, release, promote and update the listing from the Claude phone app without a laptop. Covers package rename, upload keystore and signing (backed up to Google Drive → Key Stores when connected), release build, GitHub Actions CI/CD driven by commit-message or tag commands (release, status, listing, promote, test) with results on a ci-status branch, store listing text, icon, feature graphic, phone and foldable screenshots, privacy policy, Play Console form answers, GitHub secrets, Play API listing upload, Claude GitHub App and cloud environment setup, commit and push, and an emailed release report. Use when the user says the app works and asks to "prepare the app for release", "get it ready for the Play Store", "publish to Play", or similar, including for client apps on the client's Play account.
 ---
 
 # Flutter → Google Play release, end to end
@@ -10,6 +10,12 @@ Play account. They've already tested the app on a phone. Your job is to take it
 from "works on my phone" to "CI publishes it to Play", doing everything you can
 yourself. **Stop only for things only the user can provide or do**, then carry on
 until the end.
+
+After this run, the developer often works **only from the Claude phone app**,
+in Claude Code cloud sessions with no laptop. So the finished repo must let a
+cloud session test, release, promote and update the listing on its own. The
+signing key and Play key stay in GitHub secrets, and every Play action runs in
+GitHub Actions (Phases 5 and 10).
 
 `$SKILL` below means this skill's folder: `~/.claude/skills/flutter-play-release`.
 Scripts are standard Python. Run them with the Python used for the user's other
@@ -160,14 +166,41 @@ when the user supplied an existing client keystore that isn't in Drive yet.
 4. A version: if this is an update, `version:` +build must exceed the highest
    versionCode already on Play.
 
-## Phase 5 — CI/CD
+## Phase 5 — CI/CD and cloud control files
 
 `python $SKILL/scripts/install_ci.py . --app-name "<Name>" [--version-offset N]`.
 For an update, N must be more than the highest versionCode already on Play.
-The workflow builds on `v*.*.*` tags (track `internal`). Manual runs can pick the
-track and `completed` or `draft` status. It needs 5 secrets: ANDROID_KEYSTORE_BASE64,
-ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD and
-PLAY_SERVICE_ACCOUNT_JSON.
+It writes:
+- `.github/workflows/android-release.yml`: one workflow for everything Play. It
+  is driven by a **command** in a commit message pushed to any branch, or by a tag:
+
+  | Command | Commit message | Tag |
+  |---|---|---|
+  | test | `[play: test]` | `play-test-<n>` |
+  | release | `[play: release 1.2.3 alpha]` (+ `draft`) | `v1.2.3`, `v1.2.3-beta` |
+  | status | `[play: status]` | `play-status-<n>` |
+  | listing | `[play: listing]` | `play-listing-<n>` |
+  | promote | `[play: promote alpha production]` | `play-promote-alpha-production-<n>` |
+
+  A release runs analyze and tests, builds the signed AAB (versionCode = run
+  number + offset) and attaches it to a GitHub Release. Then it uploads to the
+  track and emails the report if the Gmail secrets exist. A release from a
+  non-main branch fast-forwards main when possible. Every run writes its
+  result to `STATUS.md` on the **`ci-status` branch**, which is how a cloud
+  session reads results with plain git. Commit messages matter because a cloud
+  session may only be allowed to push its own branch, not tags.
+- `tool/release/` (ci.py, play_api.py, send_release_email.py): the scripts the
+  workflow runs. They're in the repo so a cloud session has them.
+- `tool/cloud/setup.sh`: installs the same Flutter version in a cloud environment.
+- `CLAUDE.md`: a "Google Play releases" section between markers that teaches
+  any future session the commands, how to wait for `ci-status`, what to ask the
+  user before production, and what never to commit. If the project already has
+  a CLAUDE.md, the rest is kept.
+- `docs/RELEASING.md`.
+
+Secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
+ANDROID_KEY_PASSWORD, PLAY_SERVICE_ACCOUNT_JSON, plus optional GMAIL_SENDER,
+GMAIL_APP_PASSWORD and REPORT_RECIPIENT for the CI email.
 
 ## Phase 6 — Store graphics
 
@@ -221,9 +254,12 @@ Only as agreed in Phase 1:
    Leave out unrelated editor files. Commit with a descriptive message plus the
    attribution line from the system reminder. Push.
 2. Check the privacy URL returns HTTP 200.
-3. Secrets: `GITHUB_TOKEN=... python $SKILL/scripts/set_github_secrets.py . <key.json>`
-   (needs `pip install pynacl requests`; ask before installing). Without a token,
-   give the user the table of 5 secrets and this PowerShell one-liner:
+3. Secrets: `GITHUB_TOKEN=... python $SKILL/scripts/set_github_secrets.py . <key.json> [--report-to a@x.com,b@y.com]`
+   (needs `pip install pynacl requests`; ask before installing). It also sets
+   the 3 Gmail secrets from `~/.play-release/gmail.env` when that file exists, so
+   CI emails each release (pass `--report-to` for the Phase 1 recipients). Without
+   a token, give the user the table of secrets (5 required, 3 optional email) and
+   this PowerShell one-liner:
    `[Convert]::ToBase64String([IO.File]::ReadAllBytes("android\app\upload-keystore.jks")) | Set-Clipboard`
 
 ## Phase 9 — Play Console (the user's part) + API
@@ -246,7 +282,34 @@ Once READY: `python $SKILL/scripts/play_api.py upload . <key.json> --dry-run`, t
 run it without `--dry-run`. Then remind the user to upload `store/android/foldable/*`
 by hand (Main store listing → Foldable screenshots); the API has no slot for them.
 
-## Phase 10 — Email report
+## Phase 10 — Cloud control (release from the phone)
+
+This makes the repo usable from a Claude Code cloud session in the Claude phone
+app. Skip it only if the user chose not to push in Phase 1.
+
+1. **Prove the CI loop yourself first.** Push a status command and wait for its
+   result on `ci-status`. Use the polling loop in the project's CLAUDE.md, run in
+   the background, about 2 minutes:
+   `git commit --allow-empty -m "Check Play access from CI [play: status]" && git push`.
+   It must end `outcome: success` and list the Play tracks. If it fails, fix it
+   now: secrets missing, service account permissions, or the workflow not
+   starting. The user can't debug this from a phone.
+2. **Claude GitHub App.** Ask the user to open
+   https://github.com/apps/claude/installations/new, choose the account, then
+   **Only select repositories** → this repo (add it to an existing installation
+   if Claude is already installed) → Install/Save. Installing approves access,
+   so the user clicks it, not you. If the built-in browser is signed in to GitHub,
+   you can open the page for them and check the result afterwards.
+3. **Cloud environment.** Tell the user: Claude app → **Code** → connect GitHub
+   → pick the repo → create an environment. The defaults are fine. Optionally
+   add `bash tool/cloud/setup.sh` as its setup script so sessions start with Flutter.
+4. **First phone test.** Suggest they start a session on the repo and ask
+   *"What's on Play right now?"*. The session should send `[play: status]` and
+   report the tracks. Ask "Done?" with AskUserQuestion. If it worked, tick the
+   phase. If not, read `HISTORY.md` on `ci-status` and the Actions run to see why.
+5. Tick "Cloud control ready" in `.release/progress.md`.
+
+## Phase 11 — Email report
 
 From the project folder:
 `python $SKILL/scripts/send_release_email.py --no-bump [--to a@x.com,b@y.com]`.
@@ -257,12 +320,16 @@ missing, ask the user for the sender address and app password, write the file, a
 don't echo the password. Bundles over 20 MB aren't attached (normal for AABs with
 debug symbols). Say so.
 
-## Phase 11 — Hand-off
+## Phase 12 — Hand-off
 
 Tell the user, briefly:
 - what's done, with links: commit, privacy URL, vault path
 - what's still theirs to do, if anything, as a numbered list
-- how to ship from now on: `git tag vX.Y.Z && git push origin vX.Y.Z`
+- how to ship from now on, from the phone: open a Claude session on the repo
+  and say what they want, e.g. "release 1.0.1 to closed testing", "what's on
+  Play?", "promote closed testing to production", "update the screenshots".
+  From the laptop: `git tag v1.0.1 && git push origin v1.0.1`, or a commit with
+  `[play: release 1.0.1 alpha]`. Results are on the `ci-status` branch.
 - risks you noticed: R8, Firebase config, claims you couldn't verify
 
 ## Known pitfalls
@@ -279,4 +346,9 @@ Tell the user, briefly:
 | `rename_package.py` leaves iOS on the old ID | Fixed: it now also detects the Apple ID spelling (`com.x.myApp` vs `com.x.my_app`). Still grep for leftovers. |
 | "Too many elements" on a key | AnimatedSwitcher is showing two copies. Target a different widget. |
 | Phone screenshot rejected | The long side must be ≤ 2× the short side (1080×2340 phone captures need cropping). |
-| versionCode already used | Raise `--version-offset` or the pubspec +build above Play's highest. |
+| versionCode already used | Raise `VERSION_OFFSET` in the workflow (or `--version-offset`) above Play's highest. |
+| A command push started nothing | The message must contain `[play: ...]` exactly, in the newest commit of the push. Tags must match `v1.2.3[-track][-draft]` or `play-*`. Check the Actions tab. |
+| No `ci-status` branch after a run | The workflow lacks `contents: write`, or the repo's Actions setting limits GITHUB_TOKEN. Settings → Actions → General → Workflow permissions → Read and write. |
+| Cloud session can't push tags | Expected: its git proxy may allow only its own branch. Use the commit-message command instead. |
+| Cloud session can't push a change to `.github/workflows/` | The Claude GitHub App needs the Workflows permission. Accept the updated permissions on GitHub, or make that change from the laptop. |
+| `fast-forward main` says diverged | main moved after the session branched. Merge the session's branch (PR) on GitHub. |

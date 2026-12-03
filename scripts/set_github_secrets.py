@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Set the 5 GitHub Actions secrets the release workflow needs.
+"""Set the GitHub Actions secrets the release workflow needs.
 
     GITHUB_TOKEN=<token> python set_github_secrets.py <project_dir> <service-account.json>
+        [--report-to a@x.com,b@y.com] [--no-email]
 
 Token: a fine-grained personal access token for the repo with
 "Secrets: Read and write" (or a classic token with `repo`). If GITHUB_TOKEN
@@ -9,13 +10,16 @@ isn't set, it tries `gh auth token`.
 
 Sets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS,
 ANDROID_KEY_PASSWORD (from android/key.properties + the keystore it names) and
-PLAY_SERVICE_ACCOUNT_JSON. Values are encrypted locally with the repo's public
+PLAY_SERVICE_ACCOUNT_JSON. If ~/.play-release/gmail.env exists it also sets
+GMAIL_SENDER, GMAIL_APP_PASSWORD and REPORT_RECIPIENT (or --report-to), so CI
+emails the release report. Values are encrypted locally with the repo's public
 key (libsodium sealed box) before they're sent, and never printed.
 
 Needs: python -m pip install pynacl requests
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import os
 import re
@@ -68,10 +72,33 @@ def read_props(root: Path) -> dict[str, str]:
     return props
 
 
+def gmail_values(report_to: str | None) -> dict[str, str]:
+    env = Path.home() / ".play-release" / "gmail.env"
+    if not env.exists():
+        return {}
+    vals = {}
+    for raw in env.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    if report_to:
+        vals["REPORT_RECIPIENT"] = report_to
+    keys = ("GMAIL_SENDER", "GMAIL_APP_PASSWORD", "REPORT_RECIPIENT")
+    if not all(vals.get(k) for k in keys):
+        print(f"note: {env} is incomplete; skipping the email secrets")
+        return {}
+    return {k: vals[k] for k in keys}
+
+
 def main():
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    root, key_json = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project")
+    ap.add_argument("key_json")
+    ap.add_argument("--report-to", help="REPORT_RECIPIENT for CI emails (comma-separated)")
+    ap.add_argument("--no-email", action="store_true", help="don't set the Gmail secrets")
+    a = ap.parse_args()
+    root, key_json = Path(a.project).resolve(), Path(a.key_json)
     props = read_props(root)
     keystore = root / "android/app" / props["storeFile"]
     if not keystore.exists():
@@ -84,6 +111,8 @@ def main():
         "ANDROID_KEY_PASSWORD": props["keyPassword"],
         "PLAY_SERVICE_ACCOUNT_JSON": key_json.read_text(encoding="utf-8"),
     }
+    if not a.no_email:
+        values.update(gmail_values(a.report_to))
 
     slug = repo_slug(root)
     s = requests.Session()
@@ -105,7 +134,7 @@ def main():
         print(f"{name}: {'set' if r.status_code in (201, 204) else f'FAILED ({r.status_code})'}")
         if r.status_code not in (201, 204):
             sys.exit(1)
-    print(f"All 5 secrets set on {slug}")
+    print(f"All {len(values)} secrets set on {slug}")
 
 
 if __name__ == "__main__":

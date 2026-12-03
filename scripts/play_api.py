@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Google Play Developer API helper.
 
-    python play_api.py check  <project_dir> <service-account.json>
-    python play_api.py upload <project_dir> <service-account.json> [--dry-run]
+    python play_api.py check   <project_dir> [service-account.json]
+    python play_api.py status  <project_dir> [service-account.json]
+    python play_api.py upload  <project_dir> [service-account.json] [--dry-run]
+    python play_api.py promote <project_dir> [service-account.json] --from alpha --to production [--dry-run]
+
+The key is the JSON file, or (in CI) the PLAY_SERVICE_ACCOUNT_JSON environment
+variable holding the JSON itself or its base64. install_ci.py copies this file
+to tool/release/play_api.py so the release workflow can use it.
 
 check   Confirms the service account can open an edit for the app. Prints a
         FIX: line naming the exact step when it can't (API disabled, app missing,
         no permission, first bundle not uploaded yet). Exit code 0 = ready.
+status  Same as check, plus every track's releases and the listing title.
+promote Copies the newest rolled-out release on --from to --to, with its
+        release notes, as a full rollout. No rebuild.
 upload  Uploads the en-US listing from store/android/listing.json (app_name,
         short_description, full_description, contact_email, optional website),
         plus icon-512.png, feature-graphic.png and phone/*.png. Everything goes
@@ -18,7 +27,9 @@ The package name is read from android/app/build.gradle(.kts).
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -52,8 +63,19 @@ def package_of(root: Path) -> str:
     sys.exit("applicationId not found")
 
 
-def service(key: str):
-    info = json.loads(Path(key).read_text(encoding="utf-8"))
+def load_key(key: str | None) -> dict:
+    if key:
+        return json.loads(Path(key).read_text(encoding="utf-8"))
+    raw = os.environ.get("PLAY_SERVICE_ACCOUNT_JSON", "").strip()
+    if not raw:
+        sys.exit("No service account key: pass the JSON file, or set PLAY_SERVICE_ACCOUNT_JSON")
+    if not raw.startswith("{"):
+        raw = base64.b64decode(raw).decode("utf-8")
+    return json.loads(raw)
+
+
+def service(key: str | None):
+    info = load_key(key)
     print(f"service account: {info.get('client_email')}  (project {info.get('project_id')})")
     creds = service_account.Credentials.from_service_account_info(
         info, scopes=["https://www.googleapis.com/auth/androidpublisher"])
@@ -82,26 +104,88 @@ def explain(err: HttpError, pkg: str, info: dict) -> str:
     return f"HTTP {status}: {reason}"
 
 
-def check(root: Path, key: str) -> int:
+TRACK_NAMES = {"internal": "internal testing", "alpha": "closed testing",
+               "beta": "open testing", "production": "production"}
+
+
+def check(root: Path, key: str | None, verbose: bool = False) -> int:
     pkg = package_of(root)
     svc, info = service(key)
     edits = svc.edits()
+    title = None
     try:
         eid = edits.insert(packageName=pkg, body={}).execute()["id"]
         tracks = edits.tracks().list(packageName=pkg, editId=eid).execute().get("tracks", [])
+        if verbose:
+            try:
+                title = edits.listings().get(packageName=pkg, editId=eid,
+                                             language=LANG).execute().get("title")
+            except HttpError:
+                title = None
         edits.delete(packageName=pkg, editId=eid).execute()
     except HttpError as e:
         print("NOT READY")
         print("FIX:", explain(e, pkg, info))
         return 1
     print(f"READY: API access to {pkg} works")
+    if verbose and title:
+        print(f"  listing title ({LANG}): {title}")
     for t in tracks:
-        for r in t.get("releases", []):
-            print(f"  track {t['track']}: {r.get('status')} versionCodes={r.get('versionCodes')}")
+        releases = t.get("releases", [])
+        if not releases and not verbose:
+            continue
+        name = TRACK_NAMES.get(t["track"], t["track"])
+        if not releases:
+            print(f"  {t['track']} ({name}): no releases")
+        for r in releases:
+            extra = f", {float(r['userFraction']):.0%} of users" if r.get("userFraction") else ""
+            print(f"  {t['track']} ({name}): {r.get('name', '?')} [{r.get('status')}{extra}] "
+                  f"versionCodes={r.get('versionCodes')}")
     return 0
 
 
-def upload(root: Path, key: str, dry_run: bool) -> int:
+def promote(root: Path, key: str | None, src: str, dst: str, dry_run: bool) -> int:
+    pkg = package_of(root)
+    svc, info = service(key)
+    edits = svc.edits()
+    try:
+        eid = edits.insert(packageName=pkg, body={}).execute()["id"]
+    except HttpError as e:
+        print("FIX:", explain(e, pkg, info))
+        return 1
+    kw = dict(packageName=pkg, editId=eid)
+    try:
+        track = edits.tracks().get(**kw, track=src).execute()
+        live = [r for r in track.get("releases", [])
+                if r.get("versionCodes") and r.get("status") in ("completed", "inProgress")]
+        if not live:
+            print(f"Nothing to promote: {src} has no rolled-out release.")
+            edits.delete(**kw).execute()
+            return 1
+        rel = max(live, key=lambda r: max(int(c) for c in r["versionCodes"]))
+        new = {"name": rel.get("name"), "versionCodes": rel["versionCodes"], "status": "completed"}
+        if rel.get("releaseNotes"):
+            new["releaseNotes"] = rel["releaseNotes"]
+        edits.tracks().update(**kw, track=dst, body={"track": dst, "releases": [new]}).execute()
+        what = f"{new['name']} (versionCodes {new['versionCodes']}) from {src} to {dst}"
+        if dry_run:
+            edits.validate(**kw).execute()
+            edits.delete(**kw).execute()
+            print(f"dry run OK: would promote {what}")
+        else:
+            edits.commit(**kw).execute()
+            print(f"promoted {what} (full rollout; Google may review it first)")
+        return 0
+    except HttpError as e:
+        print("Play API error:", explain(e, pkg, info), file=sys.stderr)
+        try:
+            edits.delete(**kw).execute()
+        except HttpError:
+            pass
+        return 1
+
+
+def upload(root: Path, key: str | None, dry_run: bool) -> int:
     pkg = package_of(root)
     store = root / "store/android"
     listing = json.loads((store / "listing.json").read_text(encoding="utf-8"))
@@ -172,13 +256,21 @@ def upload(root: Path, key: str, dry_run: bool) -> int:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["check", "upload"])
+    ap.add_argument("command", choices=["check", "status", "upload", "promote"])
     ap.add_argument("project")
-    ap.add_argument("key")
+    ap.add_argument("key", nargs="?", help="service account JSON (default: $PLAY_SERVICE_ACCOUNT_JSON)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--from", dest="src", choices=["internal", "alpha", "beta"])
+    ap.add_argument("--to", dest="dst", choices=["alpha", "beta", "production"])
     a = ap.parse_args()
     root = Path(a.project).resolve()
-    sys.exit(check(root, a.key) if a.command == "check" else upload(root, a.key, a.dry_run))
+    if a.command == "promote":
+        if not (a.src and a.dst) or a.src == a.dst:
+            ap.error("promote needs --from and --to (different tracks)")
+        sys.exit(promote(root, a.key, a.src, a.dst, a.dry_run))
+    if a.command in ("check", "status"):
+        sys.exit(check(root, a.key, verbose=a.command == "status"))
+    sys.exit(upload(root, a.key, a.dry_run))
 
 
 if __name__ == "__main__":

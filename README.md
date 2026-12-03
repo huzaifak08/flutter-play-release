@@ -11,6 +11,12 @@ handles everything else. It stops again only for steps that need the Play Consol
 (creating the app, the first manual upload, the App content forms). The playbook
 is in `SKILL.md`.
 
+When it's done, you can run the app's releases **from the Claude phone app**,
+with the laptop off. Open a Claude Code cloud session on the repo and say
+"release 1.0.1 to closed testing", "what's on Play?" or "promote to production".
+GitHub Actions does the work with keys kept in GitHub secrets, and the session
+reads the result back.
+
 ## How to use it
 
 ### 1. Install (once per computer)
@@ -67,21 +73,42 @@ sends a report.
      has no slot for them)
 
    After each one, Claude asks "Done?", checks access again and carries on.
-5. When it finishes you get the report email with the icon, feature graphic and
+5. Claude checks that CI can reach Play, then asks you to:
+   - install the **Claude GitHub App** on the repo
+   - open the repo in the Claude app → **Code**, so you can run releases from your phone
+6. When it finishes you get the report email with the icon, feature graphic and
    screenshots, and a short summary of anything left to do.
 
-### 4. Ship updates afterwards
+### 4. Ship updates afterwards (phone or laptop)
 
-Bump nothing by hand. Tag and push:
+**From your phone:** Claude app → **Code** → session on the repo. Say what you
+want in plain words:
+
+- "Fix X and release 1.0.1 to closed testing"
+- "What's on Play right now?"
+- "Promote closed testing to production"
+- "Update the store screenshots / description"
+- "Run the tests"
+
+The session follows the repo's `CLAUDE.md`:
+1. It sends a command to GitHub Actions in a commit message, such as
+   `[play: release 1.0.1 alpha]`.
+2. It waits for the result on the `ci-status` branch.
+3. It tells you how it went, with the download link for the `.aab`.
+
+It asks before anything goes to open testing or production.
+
+**From the laptop:** the same commands work as commit messages, or as tags:
 
 ```sh
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.0.1          # internal testing
+git tag v1.0.1-alpha    # closed testing
+git push origin --tags
 ```
 
-GitHub Actions runs the tests, builds a signed bundle and uploads it to the
-Internal testing track. To release to another track (alpha, beta, production),
-run the **Android Release** workflow by hand from the repo's Actions tab.
+Every release runs the tests, builds a signed bundle and saves it on the repo's
+**Releases** page. It also uploads it to Play and emails the report. The
+versionCode is set by CI, so bump nothing by hand.
 
 ### If a run gets interrupted
 
@@ -108,7 +135,11 @@ project and picks up from the first unfinished step.
 |---|---|
 | `android/app/upload-keystore.jks`, `android/key.properties` | upload key (git-ignored) |
 | `android/app/build.gradle.kts` | release signing (local file or CI env vars), R8 |
-| `.github/workflows/android-release.yml` | tag `vX.Y.Z` → test → signed AAB → Play |
+| `.github/workflows/android-release.yml` | commands (commit message or tag) → test, signed AAB, Play, GitHub Release, email; status, listing, promote |
+| `tool/release/` | `ci.py`, `play_api.py`, `send_release_email.py`, used by CI and by cloud sessions |
+| `tool/cloud/setup.sh` | installs Flutter in a Claude cloud environment |
+| `CLAUDE.md` | "Google Play releases" section: tells cloud sessions how to release |
+| `ci-status` branch (on GitHub) | `STATUS.md` / `HISTORY.md`: the result of every CI command |
 | `docs/RELEASING.md`, `docs/privacy-policy.md` | release docs, public privacy policy |
 | `tool/store/screenshots_test.dart` | renders the real UI to screenshots |
 | `store/android/` | listing.json, store_config.json, icon, feature graphic, phone and foldable screenshots, Play Console answers |
@@ -129,9 +160,10 @@ project and picks up from the first unfinished step.
 | `rename_package.py` | change the app ID on Android, iOS, macOS and Linux (`--dry-run` first) |
 | `setup_signing.py` | keystore, key.properties, Gradle signing, vault backup |
 | `keystore_drive_info.py` | Drive file name and upload reference for the Google Drive keystore backup |
-| `install_ci.py` | GitHub Actions workflow + RELEASING.md (`--version-offset` for apps already on Play) |
+| `install_ci.py` | workflow, `tool/release/`, cloud setup, CLAUDE.md section, RELEASING.md (`--version-offset` for apps already on Play) |
+| `ci.py` | CI helper: reads the command, writes the `ci-status` branch (copied into each repo) |
 | `compose_store_assets.py` | icon, feature graphic, captioned and foldable screenshots, checked against Play's rules |
-| `play_api.py check/upload` | check service-account access (with exact fixes) and upload the listing |
-| `set_github_secrets.py` | set the 5 CI secrets with a GitHub token |
+| `play_api.py check/status/upload/promote` | check access (with exact fixes), show tracks, upload the listing, promote between tracks |
+| `set_github_secrets.py` | set the CI secrets with a GitHub token (5 required + Gmail ones if configured) |
 | `find_service_accounts.py` | find downloaded service-account keys |
 | `send_release_email.py` | email the release report with all store assets attached |

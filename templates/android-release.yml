@@ -1,35 +1,106 @@
 name: Android Release
 
-# Push a tag like v1.0.1 to build a signed AAB and upload it to Google Play.
-# Can also be run manually from the Actions tab and pick a track.
+# Everything Google Play goes through this workflow, so it can be driven from
+# anywhere: the laptop, github.com, or a Claude Code cloud session on a phone.
+# Send a command in a commit message (pushed to any branch) or as a tag:
+#
+#   release  [play: release 1.2.3 alpha]          tag v1.2.3 (internal), v1.2.3-beta, v1.2.3-internal-draft
+#   status   [play: status]                       tag play-status-<anything>
+#   listing  [play: listing]                      tag play-listing-<anything>
+#   promote  [play: promote alpha production]     tag play-promote-alpha-production-<anything>
+#   test     [play: test]                         tag play-test-<anything>
+#
+# Tracks: internal, alpha (closed testing), beta (open testing), production.
+# Each run writes its result to STATUS.md on the `ci-status` branch.
+# Ordinary pushes without a command skip every job. See docs/RELEASING.md.
 on:
   push:
-    tags:
-      - "v*.*.*"
+    branches: ["**"]
+    tags: ["v*.*.*", "play-*"]
   workflow_dispatch:
     inputs:
+      operation:
+        description: "What to do"
+        required: true
+        default: release
+        type: choice
+        options: [release, status, listing, promote, test]
+      version:
+        description: "release: version name, e.g. 1.2.3 (blank = pubspec.yaml)"
+        required: false
+        default: ""
       track:
-        description: "Play Store track"
+        description: "release: Play track"
         required: true
         default: internal
         type: choice
         options: [internal, alpha, beta, production]
       status:
-        description: "Release status (use draft if Play says the app is still a draft)"
+        description: "release: use draft only while Play says the app is a draft"
         required: true
         default: completed
         type: choice
         options: [completed, draft]
+      from_track:
+        description: "promote: from"
+        required: true
+        default: alpha
+        type: choice
+        options: [internal, alpha, beta]
+      to_track:
+        description: "promote: to"
+        required: true
+        default: production
+        type: choice
+        options: [alpha, beta, production]
 
-concurrency:
-  group: android-release
-  cancel-in-progress: false
+permissions:
+  contents: write # GitHub Release, ci-status branch, fast-forwarding main
 
 jobs:
+  plan:
+    # Skip ordinary pushes before a runner even starts.
+    if: >-
+      github.event_name != 'push' || github.ref_type == 'tag' ||
+      contains(github.event.head_commit.message, '[play:')
+    runs-on: ubuntu-latest
+    outputs:
+      op: ${{ steps.plan.outputs.op }}
+      version: ${{ steps.plan.outputs.version }}
+      code: ${{ steps.plan.outputs.code }}
+      track: ${{ steps.plan.outputs.track }}
+      status: ${{ steps.plan.outputs.status }}
+      from: ${{ steps.plan.outputs.from }}
+      to: ${{ steps.plan.outputs.to }}
+      label: ${{ steps.plan.outputs.label }}
+      trigger: ${{ steps.plan.outputs.trigger }}
+      delete_tag: ${{ steps.plan.outputs.delete_tag }}
+      error: ${{ steps.plan.outputs.error }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the command
+        id: plan
+        env:
+          # versionCode = run number + this offset, so it always goes up and stays
+          # above any versionCode uploaded by hand.
+          VERSION_OFFSET: "{{VERSION_OFFSET}}"
+        run: python3 tool/release/ci.py plan
+
+      - name: Mark as running on the ci-status branch
+        if: steps.plan.outputs.op != '' && steps.plan.outputs.op != 'invalid'
+        env:
+          OP: ${{ steps.plan.outputs.op }}
+          LABEL: ${{ steps.plan.outputs.label }}
+          TRIGGER: ${{ steps.plan.outputs.trigger }}
+        run: python3 tool/release/ci.py report --state running
+
   test:
+    needs: plan
+    if: needs.plan.outputs.op == 'release' || needs.plan.outputs.op == 'test'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: subosito/flutter-action@v2
         with:
@@ -42,12 +113,29 @@ jobs:
       - run: flutter test
 
   release:
-    needs: test
+    needs: [plan, test]
+    if: needs.plan.outputs.op == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: play-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      NAME: ${{ needs.plan.outputs.version }}
+      CODE: ${{ needs.plan.outputs.code }}
+      HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
+      HAS_GMAIL: ${{ secrets.GMAIL_APP_PASSWORD != '' }}
+    outputs:
+      play: ${{ steps.play.outcome }}
+      release_url: ${{ steps.ghrelease.outputs.url }}
+      email: ${{ steps.email.outcome }}
+      main: ${{ steps.main.outputs.main }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # changelog for the email, and fast-forwarding main
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -59,21 +147,9 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Work out version
-        id: version
-        run: |
-          # Version name comes from the tag (v1.2.3 -> 1.2.3), or pubspec on manual runs.
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            NAME="${GITHUB_REF#refs/tags/v}"
-          else
-            NAME="$(grep '^version:' pubspec.yaml | sed 's/version: *//; s/+.*//')"
-          fi
-          # Version code must increase on every upload; the run number always does.
-          # The offset keeps it above any build number already uploaded by hand.
-          CODE=$(( GITHUB_RUN_NUMBER + {{VERSION_OFFSET}} ))
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "Building $NAME ($CODE)"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
 
       - name: Decode keystore
         env:
@@ -85,42 +161,207 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/upload-keystore.jks"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/upload-keystore.jks" >> "$GITHUB_ENV"
 
+      - name: Set the version for this build
+        # Not committed: the version lives in the tag/command and the GitHub Release.
+        run: |
+          sed -i -E "s/^version:.*/version: ${NAME}+${CODE}/" pubspec.yaml
+          grep '^version:' pubspec.yaml
+
       - run: flutter pub get
 
       - name: Build app bundle
+        id: build
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           flutter build appbundle --release \
-            --build-name=${{ steps.version.outputs.name }} \
-            --build-number=${{ steps.version.outputs.code }} \
+            --build-name="$NAME" \
+            --build-number="$CODE" \
             --obfuscate \
             --split-debug-info=build/debug-info
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
-          name: app-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          name: app-${{ env.NAME }}-${{ env.CODE }}
           path: |
             build/app/outputs/bundle/release/app-release.aab
             build/app/outputs/mapping/release/mapping.txt
             build/debug-info
           retention-days: 30
 
+      # Keeps every bundle permanently on the repo's Releases page as
+      # <AppName>_<version>+<code>.aab. Runs before the Play upload, so a Play
+      # failure never loses the bundle.
+      - name: Publish GitHub Release
+        id: ghrelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          app=$(python3 - <<'PY'
+          import json, pathlib, re
+          p = pathlib.Path("store/android/listing.json")
+          name = json.loads(p.read_text(encoding="utf-8")).get("app_name", "") if p.exists() else ""
+          print(re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_") or "app")
+          PY
+          )
+          if [ "$GITHUB_REF_TYPE" = tag ] && [[ "$GITHUB_REF_NAME" == v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v${NAME}+${CODE}"
+          fi
+          asset="build/${app}_${NAME}+${CODE}.aab"
+          cp build/app/outputs/bundle/release/app-release.aab "$asset"
+          {
+            python3 -c "import json,pathlib; p=pathlib.Path('store/android/listing.json'); print(json.loads(p.read_text(encoding='utf-8')).get('release_notes','') if p.exists() else '')"
+            echo
+            echo "Signed Android App Bundle, version ${NAME} (versionCode ${CODE}), for track ${{ needs.plan.outputs.track }}."
+            echo "Built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > build/release_notes.md
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber
+          else
+            gh release create "$tag" "$asset" --target "$GITHUB_SHA" \
+              --title "${app//_/ } ${NAME} (${CODE})" --notes-file build/release_notes.md
+          fi
+          enc=$(python3 -c "import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))" "$tag")
+          echo "url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$enc" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes for Play
+        run: |
+          mkdir -p build/whatsnew
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("store/android/listing.json")
+          notes = json.loads(p.read_text(encoding="utf-8")).get("release_notes", "").strip() if p.exists() else ""
+          import os
+          notes = notes or f"Version {os.environ['NAME']}"
+          pathlib.Path("build/whatsnew/whatsnew-en-US").write_text(notes[:500], encoding="utf-8")
+          PY
+
       - name: Upload to Google Play
+        id: play
+        if: env.HAS_PLAY == 'true'
         uses: r0adkll/upload-google-play@v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: {{PACKAGE}}
           releaseFiles: build/app/outputs/bundle/release/app-release.aab
-          track: ${{ github.event.inputs.track || 'internal' }}
-          # Tag pushes roll out straight away. Manual runs can choose "draft",
-          # which Play requires while the app has never had a release rolled out.
-          status: ${{ github.event.inputs.status || 'completed' }}
+          releaseName: ${{ env.NAME }} (${{ env.CODE }})
+          track: ${{ needs.plan.outputs.track }}
+          # "draft" is required while the app has never had a release rolled out.
+          status: ${{ needs.plan.outputs.status }}
+          whatsNewDirectory: build/whatsnew
           mappingFile: build/app/outputs/mapping/release/mapping.txt
+
+      - name: Email the release report
+        id: email
+        if: env.HAS_GMAIL == 'true'
+        continue-on-error: true
+        env:
+          GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPORT_RECIPIENT: ${{ secrets.REPORT_RECIPIENT }}
+        run: python tool/release/send_release_email.py --no-bump
+
+      # A release from a working branch (e.g. a Claude cloud session's branch)
+      # brings main up to the released code when that's a plain fast-forward.
+      - name: Fast-forward main
+        id: main
+        if: github.ref_type == 'branch' && github.ref_name != 'main'
+        run: |
+          if git merge-base --is-ancestor origin/main "$GITHUB_SHA"; then
+            if git push origin "$GITHUB_SHA:refs/heads/main"; then
+              echo "main=updated" >> "$GITHUB_OUTPUT"
+            else
+              echo "main=diverged" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "main=diverged" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Clean up keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/upload-keystore.jks"
+
+  play:
+    needs: plan
+    if: contains(fromJSON('["status","listing","promote"]'), needs.plan.outputs.op)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: play-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      details: ${{ steps.run.outputs.details }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - run: pip install --quiet google-api-python-client google-auth
+
+      - name: Run the Play operation
+        id: run
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          OP: ${{ needs.plan.outputs.op }}
+          FROM: ${{ needs.plan.outputs.from }}
+          TO: ${{ needs.plan.outputs.to }}
+        run: |
+          out="$RUNNER_TEMP/play.txt"
+          set +e
+          case "$OP" in
+            status)  python tool/release/play_api.py status . ;;
+            listing) python tool/release/play_api.py upload . ;;
+            promote) python tool/release/play_api.py promote . --from "$FROM" --to "$TO" ;;
+          esac > "$out" 2>&1
+          code=$?
+          set -e
+          cat "$out"
+          echo "details=$(base64 -w0 "$out")" >> "$GITHUB_OUTPUT"
+          exit $code
+
+  report:
+    needs: [plan, test, release, play]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.op != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Play tracks after the release
+        if: needs.plan.outputs.op == 'release' && needs.release.outputs.play == 'success'
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          pip install --quiet google-api-python-client google-auth || true
+          python3 tool/release/play_api.py status . > "$RUNNER_TEMP/details.txt" 2>&1 || true
+
+      - name: Play operation output
+        if: needs.play.outputs.details != ''
+        env:
+          DETAILS: ${{ needs.play.outputs.details }}
+        run: printf '%s' "$DETAILS" | base64 --decode > "$RUNNER_TEMP/details.txt"
+
+      - name: Delete the trigger tag
+        if: needs.plan.outputs.delete_tag != ''
+        run: git push origin ":refs/tags/${{ needs.plan.outputs.delete_tag }}" || true
+
+      - name: Write the result to the ci-status branch
+        env:
+          OP: ${{ needs.plan.outputs.op }}
+          LABEL: ${{ needs.plan.outputs.label }}
+          TRIGGER: ${{ needs.plan.outputs.trigger }}
+          ERROR: ${{ needs.plan.outputs.error }}
+          R_TEST: ${{ needs.test.result }}
+          R_RELEASE: ${{ needs.release.result }}
+          R_PLAY: ${{ needs.play.result }}
+          TRACK: ${{ needs.plan.outputs.track }}
+          PLAY_UPLOAD: ${{ needs.release.outputs.play }}
+          RELEASE_URL: ${{ needs.release.outputs.release_url }}
+          EMAIL: ${{ needs.release.outputs.email }}
+          MAIN: ${{ needs.release.outputs.main }}
+        run: python3 tool/release/ci.py report --state done --details "$RUNNER_TEMP/details.txt"
