@@ -227,7 +227,8 @@ GMAIL_APP_PASSWORD and REPORT_RECIPIENT for the CI email.
 
 1. `store/android/listing.json`:
    `{app_name, package_name, category, tags, contact_email, privacy_policy_url,
-   release_track: "Internal testing", short_description (≤80), full_description
+   service_account_email (the key JSON's client_email; the report email shows it
+   as the user to add in Play Console), release_track: "Internal testing", short_description (≤80), full_description
    (≤4000, plain text, • bullets, no ALL-CAPS spam, no "best/#1" claims, no
    competitor names), release_notes (≤500)}`. Every feature you claim must exist in the code.
 2. Privacy policy at `docs/privacy-policy.md`:
@@ -312,7 +313,11 @@ app. Skip it only if the user chose not to push in Phase 1.
 ## Phase 11 — Email report
 
 From the project folder:
-`python $SKILL/scripts/send_release_email.py --no-bump [--to a@x.com,b@y.com]`.
+`python $SKILL/scripts/send_release_email.py --no-bump --service-account <key.json> [--to a@x.com,b@y.com]`.
+The report shows the Play service account email (the key's `client_email`) and
+whether it already has access to the app. If it doesn't, the email flags it to
+be added as a user in Play Console → Users and permissions. Without a key file,
+it falls back to `service_account_email` in listing.json.
 Do a `--dry-run` first if anything changed. Gmail settings come from
 `~/.play-release/gmail.env` (copy `$SKILL/templates/gmail.env.example`; it needs a
 Google app password from https://myaccount.google.com/apppasswords). If it's

@@ -21,6 +21,7 @@ Store assets are picked up from `store/android/` (PNG only):
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import mimetypes
@@ -396,6 +397,58 @@ def git_changelog(limit: int = 20) -> tuple[str, list[str]]:
 # Store listing
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# Play service account
+# --------------------------------------------------------------------------- #
+
+def load_service_account(arg: str | None, listing: dict | None) -> tuple[str, dict | None]:
+    """(client_email, key info or None). Sources, first match wins:
+    --service-account (an email, or a path to the key JSON), the
+    PLAY_SERVICE_ACCOUNT_JSON env var (raw JSON or base64; set in CI), then
+    service_account_email in listing.json."""
+    if arg and "@" in arg and not Path(arg).exists():
+        return arg, None
+    if arg:
+        try:
+            key = json.loads(Path(arg).read_text(encoding="utf-8"))
+            return key.get("client_email", ""), key
+        except (OSError, ValueError) as exc:
+            fail(f"--service-account {arg}: not an email or a readable key JSON ({exc})")
+    raw = os.environ.get("PLAY_SERVICE_ACCOUNT_JSON", "").strip()
+    if raw:
+        try:
+            key = json.loads(raw if raw.startswith("{") else base64.b64decode(raw).decode("utf-8"))
+            return key.get("client_email", ""), key
+        except ValueError:
+            info("PLAY_SERVICE_ACCOUNT_JSON isn't valid JSON or base64 JSON; ignoring it.")
+    return (listing or {}).get("service_account_email", ""), None
+
+
+def play_access(key: dict | None, package: str) -> bool | None:
+    """True if the service account can open the app in Play, False if Play says
+    no (not invited, no access, or app missing), None if it can't be checked
+    (no key, or the Google API packages aren't installed)."""
+    if not key:
+        return None
+    try:
+        from google.oauth2 import service_account
+        from googleapiclient.discovery import build
+        from googleapiclient.errors import HttpError
+    except ImportError:
+        return None
+    try:
+        creds = service_account.Credentials.from_service_account_info(
+            key, scopes=["https://www.googleapis.com/auth/androidpublisher"])
+        edits = build("androidpublisher", "v3", credentials=creds, cache_discovery=False).edits()
+        edit_id = edits.insert(packageName=package, body={}).execute()["id"]
+        edits.delete(packageName=package, editId=edit_id).execute()
+        return True
+    except HttpError as exc:
+        return False if exc.resp.status in (401, 403, 404) else None
+    except Exception:  # network, bad key: report as "couldn't check"
+        return None
+
+
 def load_listing() -> dict | None:
     if not LISTING_PATH.exists():
         return None
@@ -447,6 +500,21 @@ class Report:
     warnings: list[str]
     aab_stale: bool
     listing: dict | None = None
+    service_account: str = ""
+    # True: already has access to this app; False: Play says it doesn't
+    # (add it as a user); None: not checked.
+    service_account_access: bool | None = None
+
+    @property
+    def service_account_note(self) -> str:
+        if not self.service_account:
+            return ("not set: use the client_email from the GCP key JSON, "
+                    "and add it as a user in Play Console")
+        return {True: "already has access to this app; nothing to do",
+                False: "NOT added yet: add it in Play Console → Users and permissions → "
+                       "Invite new users, with access to this app and release permissions",
+                None: "add it in Play Console → Users and permissions if it isn't there yet "
+                      "(access to this app + release permissions)"}[self.service_account_access]
 
     @property
     def issues(self) -> dict[str, str]:
@@ -473,6 +541,12 @@ class Report:
             (None if not self.listing else bool(self.listing.get("privacy_policy_url")),
              "Privacy policy URL" + (f": {self.listing['privacy_policy_url']}"
                                      if self.listing and self.listing.get("privacy_policy_url") else "")),
+            (self.service_account_access,
+             f"Play service account {self.service_account} added as a user in Play Console "
+             "(Users and permissions: app access + release permissions)"
+             if self.service_account else
+             "Add the Play service account (client_email from the GCP key JSON) as a user in "
+             "Play Console → Users and permissions"),
             (None, "App content: Data safety, content rating, target audience"),
             (None if not self.listing else bool(self.listing.get("release_track")),
              f"Release track selected: {self.listing['release_track']}"
@@ -491,6 +565,8 @@ def render_text(r: Report) -> str:
         f"Package name:  {r.package}",
         f"Version:       {r.version.previous} -> {r.version.new}",
         f"Build number:  {r.version.previous_build} -> {r.version.new_build}",
+        f"Service account: {r.service_account or '(not set)'}",
+        f"               {r.service_account_note}",
         "",
     ]
     if r.warnings:
@@ -599,6 +675,12 @@ def render_html(r: Report) -> str:
         f'font-weight:700;display:inline-block;width:20px">{icon[d][0]}</span>{e(t)}</li>'
         for d, t in r.checklist())
 
+    sa_color = {True: "#16a34a", False: "#dc2626", None: "#6b7280"}[r.service_account_access]
+    service_account = (
+        (f"<code>{e(r.service_account)}</code><br>" if r.service_account else "(not set)<br>")
+        + f"<span style='font-weight:{600 if r.service_account_access is False else 400};"
+          f"color:{sa_color};font-size:12px'>{e(r.service_account_note)}</span>")
+
     section = 'style="font-size:15px;margin:28px 0 8px;color:#111827"'
     return f"""<!doctype html>
 <html><body style="margin:0;background:#f3f4f6;font-family:Segoe UI,Roboto,Arial,sans-serif;color:#111827">
@@ -614,6 +696,7 @@ def render_html(r: Report) -> str:
       {row("Package name", f"<code>{e(r.package)}</code>")}
       {row("Version", f"{e(r.version.previous)} &rarr; {e(r.version.new)}")}
       {row("Build number", f"{e(r.version.previous_build)} &rarr; {e(r.version.new_build)}")}
+      {row("Play service account", service_account)}
     </table>
     <h3 {section}>{e(r.changelog_title)}</h3>
     <ul style="padding-left:18px;font-size:13px;margin:0">{commits}</ul>
@@ -698,6 +781,11 @@ def parse_args() -> argparse.Namespace:
                    help="do not bump; report the current version (use to resend)")
     p.add_argument("--to", metavar="EMAIL[,EMAIL]",
                    help="override REPORT_RECIPIENT, e.g. to also send to the client")
+    p.add_argument("--service-account", metavar="EMAIL|KEY.json",
+                   help="Play service account: its email, or the key JSON (then the email is read "
+                        "from it and its access to the app is checked). Default: the "
+                        "PLAY_SERVICE_ACCOUNT_JSON env var (CI), then service_account_email in "
+                        "store/android/listing.json")
     p.add_argument("--dry-run", action="store_true",
                    help="change nothing, send nothing; write an HTML preview instead")
     return p.parse_args()
@@ -738,9 +826,15 @@ def main() -> None:
                      else f"Store listing: '{key}' is missing"
                      for key, problem in listing_issues(listing).items()]
 
+    sa_email, sa_key = load_service_account(args.service_account, listing)
+    sa_access = play_access(sa_key, package)
+    if sa_access is False:
+        warnings.append(f"The Play service account {sa_email} has no access to {package} yet. "
+                        "Add it as a user in Play Console → Users and permissions.")
+
     title, commits = git_changelog()
     report = Report(app_name, package, version, title, commits, collect_attachments(),
-                    warnings, aab_stale, listing)
+                    warnings, aab_stale, listing, sa_email, sa_access)
 
     if args.dry_run:
         PREVIEW_PATH.parent.mkdir(parents=True, exist_ok=True)

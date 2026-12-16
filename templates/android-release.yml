@@ -264,7 +264,12 @@ jobs:
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           REPORT_RECIPIENT: ${{ secrets.REPORT_RECIPIENT }}
-        run: python tool/release/send_release_email.py --no-bump
+          # Lets the report show the service account email and whether it has
+          # been added as a user in Play Console yet.
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          pip install --quiet google-api-python-client google-auth || true
+          python tool/release/send_release_email.py --no-bump
 
       # A release from a working branch (e.g. a Claude cloud session's branch)
       # brings main up to the released code when that's a plain fast-forward.
