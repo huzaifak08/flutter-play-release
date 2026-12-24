@@ -571,12 +571,12 @@ def render_text(r: Report) -> str:
     ]
     if r.warnings:
         lines += ["WARNINGS", *[f"  ! {w}" for w in r.warnings], ""]
-    lines += [r.changelog_title, *([f"  - {c}" for c in r.commits] or ["  (none)"]), ""]
+    lines += listing_text(r)
+    lines += ["", r.changelog_title, *([f"  - {c}" for c in r.commits] or ["  (none)"]), ""]
     lines += ["Attachments", *([f"  - {p.name} ({label}, {human_size(p.stat().st_size)})"
                                 for p, label in r.files.attached] or ["  (none)"])]
     if r.files.skipped:
         lines += ["Not attached", *[f"  - {name}: {why}" for name, why in r.files.skipped]]
-    lines += listing_text(r)
     lines += ["", "Play Console upload checklist",
               *[f"  {marks[done]} {text}" for done, text in r.checklist()]]
     return "\n".join(lines) + "\n"
@@ -606,14 +606,38 @@ def listing_text(r: Report) -> list[str]:
     return lines
 
 
+# Email apps strip scripts, so a copy button can't write to the clipboard. Instead
+# each important value sits in a box that selects all of it with one tap
+# (user-select: all, where the app supports it), and the clipboard icon on the
+# right shows which values are meant to be copied.
+COPY_ICON = ('<span title="Tap the value to select all of it, then copy" '
+             'style="font-size:15px;color:#9ca3af;cursor:default">&#128203;</span>')
+
+
+def copyable(inner_html: str, block: bool = False) -> str:
+    """Wrap an already-escaped value so one tap selects all of it."""
+    if block:
+        return (f'<div style="-webkit-user-select:all;user-select:all;white-space:pre-wrap;'
+                f'background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;'
+                f'padding:12px 14px;font-size:14px;line-height:1.5">{inner_html}</div>')
+    return (f'<span style="-webkit-user-select:all;user-select:all;background:#f3f4f6;'
+            f'border:1px solid #e5e7eb;border-radius:6px;padding:2px 8px">{inner_html}</span>')
+
+
+def table_row(label: str, value: str, copy: bool = False, bold: bool = False) -> str:
+    """Label | value | copy icon (right-aligned, empty when copy is False)."""
+    return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280;vertical-align:top;'
+            f'white-space:nowrap">{html.escape(label)}</td>'
+            f'<td style="padding:6px 0;vertical-align:top;{"font-weight:600;" if bold else ""}'
+            f'word-break:break-word">{value}</td>'
+            f'<td style="padding:6px 0 6px 12px;vertical-align:top;text-align:right;width:24px">'
+            f'{COPY_ICON if copy else ""}</td></tr>')
+
+
 def listing_html(r: Report, section: str) -> str:
     if not r.listing:
         return ""
     e, l = html.escape, r.listing
-
-    def row(label: str, value: str) -> str:
-        return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280;vertical-align:top">'
-                f'{e(label)}</td><td style="padding:6px 0">{value}</td></tr>')
 
     def counter(key: str, text: str) -> str:
         _, limit = PLAY_LIMITS[key]
@@ -624,30 +648,35 @@ def listing_html(r: Report, section: str) -> str:
                     f'border-radius:999px;padding:2px 10px;margin:2px 4px 2px 0;font-size:12px">'
                     f'{e(t)}</span>' for t in l.get("tags") or [])
     policy_url = l.get("privacy_policy_url") or ""
-    privacy = (f'<a href="{e(policy_url)}" style="color:#5b21b6">{e(policy_url)}</a>'
-               if policy_url else "(not set)")
+    # The URL is plain selectable text (tapping a link would open it instead);
+    # a small "open" link sits under it.
+    privacy = (f'{copyable(e(policy_url))}<br><a href="{e(policy_url)}" '
+               f'style="color:#5b21b6;font-size:12px">open</a>' if policy_url else "(not set)")
+    email = l.get("contact_email", "")
     track_name = l.get("release_track") or ""
     track = (f'<span style="display:inline-block;background:#dcfce7;color:#166534;'
              f'border-radius:999px;padding:2px 10px;font-size:12px;font-weight:600">'
              f'{e(track_name)}</span>' if track_name else "(not chosen)")
     title = l.get("app_name", "")
-    title_cell = "<b>" + e(title) + "</b> &nbsp;" + counter("app_name", title)
+    title_cell = copyable("<b>" + e(title) + "</b>") + " &nbsp;" + counter("app_name", title)
     blocks = ""
     for key in ("short_description", "full_description", "release_notes"):
         text = l.get(key) or ""
-        blocks += (f'<p style="margin:16px 0 6px;font-weight:600;font-size:14px">'
-                   f'{e(PLAY_LIMITS[key][0])} &nbsp;{counter(key, text)}</p>'
-                   f'<div style="white-space:pre-wrap;background:#f9fafb;border:1px solid #e5e7eb;'
-                   f'border-radius:8px;padding:12px 14px;font-size:14px;line-height:1.5">'
-                   f'{e(text) or "(empty)"}</div>')
+        blocks += (f'<table style="border-collapse:collapse;width:100%;margin:16px 0 6px"><tr>'
+                   f'<td style="font-weight:600;font-size:14px;padding:0">'
+                   f'{e(PLAY_LIMITS[key][0])} &nbsp;{counter(key, text)}</td>'
+                   f'<td style="text-align:right;padding:0;width:24px">'
+                   f'{COPY_ICON if text else ""}</td></tr></table>'
+                   + (copyable(e(text), block=True) if text else
+                      '<div style="color:#6b7280;font-size:14px">(empty)</div>'))
     return (f'<h3 {section}>Store listing</h3>'
-            f'<table style="border-collapse:collapse;font-size:14px">'
-            f'{row("Title", title_cell)}'
-            f'{row("Category", e(l.get("category", "")))}'
-            f'{row("Tags", tags or "(none)")}'
-            f'{row("Contact email", e(l.get("contact_email", "")))}'
-            f'{row("Privacy policy", privacy)}'
-            f'{row("Release track", track)}'
+            f'<table style="border-collapse:collapse;font-size:14px;width:100%">'
+            f'{table_row("Title", title_cell, copy=bool(title))}'
+            f'{table_row("Category", e(l.get("category", "")))}'
+            f'{table_row("Tags", tags or "(none)")}'
+            f'{table_row("Contact email", copyable(e(email)) if email else "(not set)", copy=bool(email))}'
+            f'{table_row("Privacy policy", privacy, copy=bool(policy_url))}'
+            f'{table_row("Release track", track)}'
             f'</table>{blocks}')
 
 
@@ -655,9 +684,8 @@ def render_html(r: Report) -> str:
     e = html.escape
     icon = {True: ("&#10003;", "#16a34a"), False: ("&#10007;", "#dc2626"), None: ("&#9675;", "#9ca3af")}
 
-    def row(label: str, value: str) -> str:
-        return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280">{e(label)}</td>'
-                f'<td style="padding:6px 0;font-weight:600">{value}</td></tr>')
+    def row(label: str, value: str, copy: bool = False) -> str:
+        return table_row(label, value, copy=copy, bold=True)
 
     warnings = "".join(
         f'<div style="background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:8px;'
@@ -677,7 +705,8 @@ def render_html(r: Report) -> str:
 
     sa_color = {True: "#16a34a", False: "#dc2626", None: "#6b7280"}[r.service_account_access]
     service_account = (
-        (f"<code>{e(r.service_account)}</code><br>" if r.service_account else "(not set)<br>")
+        (f"{copyable('<code>' + e(r.service_account) + '</code>')}<br>"
+         if r.service_account else "(not set)<br>")
         + f"<span style='font-weight:{600 if r.service_account_access is False else 400};"
           f"color:{sa_color};font-size:12px'>{e(r.service_account_note)}</span>")
 
@@ -691,19 +720,19 @@ def render_html(r: Report) -> str:
   </div>
   <div style="padding:24px 32px 32px">
     {warnings}
-    <table style="border-collapse:collapse;font-size:14px">
-      {row("App name", e(r.app_name))}
-      {row("Package name", f"<code>{e(r.package)}</code>")}
-      {row("Version", f"{e(r.version.previous)} &rarr; {e(r.version.new)}")}
+    <table style="border-collapse:collapse;font-size:14px;width:100%">
+      {row("App name", copyable(e(r.app_name)), copy=True)}
+      {row("Package name", copyable(f"<code>{e(r.package)}</code>"), copy=True)}
+      {row("Version", f"{e(r.version.previous)} &rarr; {copyable(e(r.version.new))}", copy=True)}
       {row("Build number", f"{e(r.version.previous_build)} &rarr; {e(r.version.new_build)}")}
-      {row("Play service account", service_account)}
+      {row("Play service account", service_account, copy=bool(r.service_account))}
     </table>
+    {listing_html(r, section)}
     <h3 {section}>{e(r.changelog_title)}</h3>
     <ul style="padding-left:18px;font-size:13px;margin:0">{commits}</ul>
     <h3 {section}>Attachments</h3>
     <ul style="padding-left:18px;font-size:14px;margin:0">{attached}</ul>
     {skipped}
-    {listing_html(r, section)}
     <h3 {section}>Play Console upload checklist</h3>
     <ul style="padding-left:0;font-size:14px;margin:0">{checklist}</ul>
   </div>
