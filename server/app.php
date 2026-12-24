@@ -480,7 +480,7 @@ function layout(string $title, string $body, int $code = 200): never
 
 function not_found(): never
 {
-    layout('Not found', '<main class="narrow"><h1>Not found</h1><p class="muted">There is nothing at this address.</p></main>', 404);
+    layout('Not found', '<main class="narrow"><div class="glass login"><h1>Not found</h1><p class="muted">There is nothing at this address.</p></div></main>', 404);
 }
 
 function login_page(array $app, string $error, int $code = 200): never
@@ -494,8 +494,8 @@ function login_page(array $app, string $error, int $code = 200): never
         . '<input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>'
         . ($error ? '<p class="error">' . h($error) . '</p>' : '')
         . '<button type="submit" class="primary">Open report</button></form>';
-    layout($app['name'] . ' release report', '<main class="narrow"><p class="eyebrow">RELEASE REPORT</p>'
-        . '<h1>' . h($app['name']) . '</h1>' . $form . '</main>', $code);
+    layout($app['name'] . ' release report', '<main class="narrow"><div class="glass login"><p class="eyebrow">Release report</p>'
+        . '<h1>' . h($app['name']) . '</h1>' . $form . '</div></main>', $code);
 }
 
 function handle_login(array $app): never
@@ -556,121 +556,129 @@ function report_page(array $app, string $version): never
     $limits = (array)($r['limits'] ?? []);
     $sa = (array)($r['service_account'] ?? []);
     $track = (string)($r['track'] ?? ($l['release_track'] ?? ''));
-    $out = '<main>';
+    $base = rtrim(REPORTS_BASE, '/') . '/' . $app['slug'];
+    $out = '<main class="report">';
 
-    // Header
-    $icon = isset($byKind['icon'][0]) ? $img($byKind['icon'][0], 'icon') : '';
-    $out .= '<header class="hero">' . $icon . '<div><p class="eyebrow">RELEASE REPORT</p><h1>'
+    // Top bar: icon, name, version, track, and the download
+    $icon = isset($byKind['icon'][0]) ? $img($byKind['icon'][0], 'icon') : '<div class="icon blank"></div>';
+    $pills = ($track !== '' ? '<span class="pill">' . h($track) . '</span>' : '')
+        . '<span class="pill">Build ' . h($r['build'] ?? '') . '</span>'
+        . '<span class="pill">' . h(gmdate('j M Y, H:i', (int)($r['uploaded'] ?? time()))) . ' UTC</span>';
+    $aab = $byKind['aab'][0] ?? null;
+    $actions = $aab
+        ? '<a class="download" href="' . h(file_url($app, $version, $aab['name'])) . '">&#8615; Download .aab <span>'
+            . h(human_size((int)$aab['size'])) . '</span></a>'
+        : '<span class="pill">Bundle not stored' . (isset($r['bundle_note']) ? ': ' . h($r['bundle_note']) : '') . '</span>';
+    if (!empty($r['github_release_url'])) {
+        $actions .= '<a class="ghost" href="' . h($r['github_release_url']) . '" target="_blank" rel="noopener" title="Needs access to the repo">GitHub</a>';
+    }
+    $actions .= '<a class="ghost" href="' . h($base . '/logout') . '">Sign out</a>';
+    $out .= '<header class="glass hero">' . $icon . '<div class="title"><p class="eyebrow">Release report</p><h1>'
         . h($r['app_name'] ?? $app['name']) . ' <span class="ver">' . h($r['version_name'] ?? $version) . '</span></h1>'
-        . '<p class="muted">' . ($track !== '' ? 'Track: <b>' . h($track) . '</b> · ' : '')
-        . 'Published ' . h(gmdate('j M Y, H:i', (int)($r['uploaded'] ?? time()))) . ' UTC</p></div></header>';
+        . '<div class="pills">' . $pills . '</div></div><div class="actions">' . $actions . '</div></header>';
 
     foreach ((array)($r['warnings'] ?? []) as $w) {
-        $out .= '<div class="warn">&#9888; ' . h($w) . '</div>';
+        $out .= '<div class="warn glass">&#9888;&#xFE0E; ' . h($w) . '</div>';
     }
 
-    // Key details
+    $counter = function (string $key, string $text) use ($limits): string {
+        $limit = (int)($limits[$key][1] ?? 0);
+        if (!$limit) {
+            return '';
+        }
+        $len = char_len($text);
+        return ' <span class="count' . ($len > $limit ? ' bad' : '') . '">' . $len . '/' . $limit . '</span>';
+    };
+
+    // ----- Left column
+    $left = '';
     $saNote = (string)($sa['note'] ?? '');
     $saClass = ($sa['access'] ?? null) === true ? 'ok' : (($sa['access'] ?? null) === false ? 'bad' : 'muted');
-    $out .= '<section><h2>App details</h2>'
+    $left .= '<section class="glass"><h2>App</h2>'
         . row('App name', h($r['app_name'] ?? ''), (string)($r['app_name'] ?? ''))
-        . row('Package name', '<code>' . h($r['package'] ?? '') . '</code>', (string)($r['package'] ?? ''))
-        . row('Version', h($r['version_name'] ?? $version), (string)($r['version_name'] ?? $version))
-        . row('Build number (versionCode)', h($r['build'] ?? ''), (string)($r['build'] ?? ''))
-        . row('Play service account', ($sa['email'] ?? '') !== ''
+        . row('Package', '<code>' . h($r['package'] ?? '') . '</code>', (string)($r['package'] ?? ''))
+        . row('Version', h($r['version_name'] ?? $version) . ' <span class="muted">(' . h($r['build'] ?? '') . ')</span>',
+            (string)($r['version_name'] ?? $version))
+        . row('Service account', ($sa['email'] ?? '') !== ''
             ? '<code>' . h($sa['email']) . '</code><div class="note ' . $saClass . '">' . h($saNote) . '</div>'
             : '<span class="muted">' . h($saNote ?: 'not set') . '</span>', (string)($sa['email'] ?? ''))
         . '</section>';
 
-    // Downloads
-    $out .= '<section><h2>Downloads</h2>';
-    $aab = $byKind['aab'][0] ?? null;
-    if ($aab) {
-        $out .= '<a class="download" href="' . h(file_url($app, $version, $aab['name'])) . '">&#11015; '
-            . h($aab['name']) . ' <span>' . h(human_size((int)$aab['size'])) . '</span></a>';
-    } else {
-        $out .= '<p class="muted">The app bundle isn\'t stored for this release'
-            . (isset($r['bundle_note']) ? ' (' . h($r['bundle_note']) . ')' : ' (only the newest ' . KEEP_AABS . ' are kept)') . '.</p>';
-    }
-    if (!empty($r['github_release_url'])) {
-        $out .= '<p><a href="' . h($r['github_release_url']) . '" target="_blank" rel="noopener">GitHub Release</a>'
-            . ' <span class="muted">(needs access to the repo)</span></p>';
-    }
-    $out .= '</section>';
-
-    // Store listing
     if ($l) {
-        $counter = function (string $key, string $text) use ($limits): string {
-            $limit = (int)($limits[$key][1] ?? 0);
-            if (!$limit) {
-                return '';
-            }
-            $len = char_len($text);
-            return ' <span class="count' . ($len > $limit ? ' bad' : '') . '">' . $len . ' / ' . $limit . '</span>';
-        };
         $policy = (string)($l['privacy_policy_url'] ?? '');
         $tags = implode(' ', array_map(fn($t) => '<span class="tag">' . h($t) . '</span>', (array)($l['tags'] ?? [])));
-        $out .= '<section><h2>Store listing</h2>'
+        $left .= '<section class="glass"><h2>Store listing</h2>'
             . row('Title', '<b>' . h($l['app_name'] ?? '') . '</b>' . $counter('app_name', (string)($l['app_name'] ?? '')), (string)($l['app_name'] ?? ''))
             . row('Category', h($l['category'] ?? ''), (string)($l['category'] ?? ''))
             . row('Tags', $tags ?: '<span class="muted">none</span>', implode(', ', (array)($l['tags'] ?? [])))
             . row('Contact email', h($l['contact_email'] ?? ''), (string)($l['contact_email'] ?? ''))
             . row('Privacy policy', $policy !== '' ? '<a href="' . h($policy) . '" target="_blank" rel="noopener">' . h($policy) . '</a>'
                 : '<span class="muted">not set</span>', $policy)
-            . row('Release track', h($l['release_track'] ?? ''), null);
+            . '</section>';
+    }
+
+    $marks = [true => ['&#10003;', 'ok'], false => ['&#10007;', 'bad']];
+    $items = '';
+    $doneCount = 0;
+    $checklist = (array)($r['checklist'] ?? []);
+    foreach ($checklist as $c) {
+        $done = $c['done'] ?? null;
+        $doneCount += $done === true ? 1 : 0;
+        [$mark, $cls] = $done === null ? ['&#9675;', 'muted'] : $marks[(bool)$done];
+        $items .= '<li><span class="mark ' . $cls . '">' . $mark . '</span><span>' . h($c['text'] ?? '') . '</span></li>';
+    }
+    if ($items !== '') {
+        $left .= '<section class="glass"><h2>Play Console checklist <span class="count">' . $doneCount . '/' . count($checklist)
+            . ' done</span></h2><ul class="checklist">' . $items . '</ul></section>';
+    }
+
+    $commits = (array)($r['commits'] ?? []);
+    $others = array_filter(array_keys(releases($app)), fn($v) => $v !== $version);
+    if ($commits || $others) {
+        $left .= '<section class="glass">';
+        if ($commits) {
+            $left .= '<details><summary>' . h($r['changelog_title'] ?? 'Changes') . ' <span class="count">' . count($commits)
+                . '</span></summary><ul class="commits">'
+                . implode('', array_map(fn($c) => '<li><code>' . h($c) . '</code></li>', $commits)) . '</ul></details>';
+        }
+        if ($others) {
+            $left .= '<div class="others"><span class="muted">Other releases</span> ' . implode('', array_map(
+                fn($v) => '<a class="pill link" href="' . h($base . '/' . rawurlencode($v)) . '">' . h($v) . '</a>',
+                array_slice($others, 0, 20))) . '</div>';
+        }
+        $left .= '</section>';
+    }
+
+    // ----- Right column
+    $right = '';
+    if ($l) {
+        $right .= '<section class="glass"><h2>Descriptions</h2>';
         foreach (['short_description', 'full_description', 'release_notes'] as $key) {
             $text = (string)($l[$key] ?? '');
             $title = (string)($limits[$key][0] ?? ucfirst(str_replace('_', ' ', $key)));
-            $out .= '<div class="block-head"><h3>' . h($title) . $counter($key, $text) . '</h3>'
+            $right .= '<div class="block-head"><h3>' . h($title) . $counter($key, $text) . '</h3>'
                 . ($text !== '' ? copy_button($text) : '') . '</div>'
-                . '<div class="block">' . ($text !== '' ? nl2br(h($text)) : '<span class="muted">empty</span>') . '</div>';
+                . '<div class="block' . ($key === 'full_description' ? ' scroll' : '') . '">'
+                . ($text !== '' ? nl2br(h($text)) : '<span class="muted">empty</span>') . '</div>';
         }
-        $out .= '</section>';
+        $right .= '</section>';
     }
 
-    // Graphics
     $graphics = '';
     if (isset($byKind['feature'][0])) {
         $graphics .= '<h3>Feature graphic</h3>' . $img($byKind['feature'][0], 'feature');
     }
     foreach (['phone' => 'Phone screenshots', 'foldable' => 'Foldable screenshots'] as $kind => $title) {
         if (!empty($byKind[$kind])) {
-            $graphics .= '<h3>' . $title . ' (' . count($byKind[$kind]) . ')</h3><div class="shots">'
+            $graphics .= '<h3>' . $title . ' <span class="count">' . count($byKind[$kind]) . '</span></h3><div class="strip">'
                 . implode('', array_map(fn($f) => $img($f, 'shot'), $byKind[$kind])) . '</div>';
         }
     }
     if ($graphics !== '') {
-        $out .= '<section><h2>Store graphics</h2><p class="muted">Tap an image to open it full size, then save it.</p>' . $graphics . '</section>';
+        $right .= '<section class="glass"><h2>Store graphics <span class="count">tap to open full size</span></h2>' . $graphics . '</section>';
     }
 
-    // Changes
-    $commits = (array)($r['commits'] ?? []);
-    if ($commits) {
-        $out .= '<section><h2>' . h($r['changelog_title'] ?? 'Changes') . '</h2><ul class="commits">'
-            . implode('', array_map(fn($c) => '<li><code>' . h($c) . '</code></li>', $commits)) . '</ul></section>';
-    }
-
-    // Checklist
-    $marks = [true => ['&#10003;', 'ok'], false => ['&#10007;', 'bad']];
-    $items = '';
-    foreach ((array)($r['checklist'] ?? []) as $c) {
-        $done = $c['done'] ?? null;
-        [$mark, $cls] = $done === null ? ['&#9675;', 'muted'] : $marks[(bool)$done];
-        $items .= '<li><span class="mark ' . $cls . '">' . $mark . '</span>' . h($c['text'] ?? '') . '</li>';
-    }
-    if ($items !== '') {
-        $out .= '<section><h2>Play Console checklist</h2><ul class="checklist">' . $items . '</ul></section>';
-    }
-
-    // Other releases
-    $others = array_filter(array_keys(releases($app)), fn($v) => $v !== $version);
-    if ($others) {
-        $out .= '<section><h2>Other releases</h2><ul class="releases">' . implode('', array_map(
-            fn($v) => '<li><a href="' . h(rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/' . rawurlencode($v)) . '">' . h($v) . '</a></li>',
-            array_slice($others, 0, 20))) . '</ul></section>';
-    }
-
-    $out .= '<footer><a href="' . h(rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/logout') . '">Sign out</a></footer></main>';
+    $out .= '<div class="cols"><div class="col">' . $left . '</div><div class="col">' . $right . '</div></div></main>';
     layout(($r['app_name'] ?? $app['name']) . ' ' . $version, $out);
 }
 
@@ -706,36 +714,75 @@ function latest_version(array $app): ?string
 // --------------------------------------------------------------------------- //
 
 const CSS = <<<'CSS'
-:root{color-scheme:light dark;--bg:#f3f4f6;--card:#fff;--text:#111827;--muted:#6b7280;--line:#e5e7eb;--accent:#7c5cff;--soft:#f9fafb}
-@media (prefers-color-scheme:dark){:root{--bg:#0b1020;--card:#151b2e;--text:#f3f4f6;--muted:#9ca3af;--line:#263049;--soft:#1b2238}}
-*{box-sizing:border-box}main *{overflow-wrap:anywhere}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",Roboto,Arial,sans-serif}
-main{max-width:760px;margin:0 auto;padding:20px 16px 48px}main.narrow{max-width:420px;padding-top:12vh}
-h1{margin:4px 0;font-size:26px}h2{font-size:17px;margin:0 0 10px}h3{font-size:15px;margin:16px 0 8px}
-.eyebrow{margin:0;font-size:12px;letter-spacing:2px;color:var(--muted)}.muted{color:var(--muted)}
-.hero{display:flex;gap:16px;align-items:center;padding:20px;border-radius:16px;color:#fff;background:linear-gradient(135deg,#7c5cff,#22d3ee);margin-bottom:16px}
-.hero .eyebrow,.hero .muted{color:rgba(255,255,255,.85)}.hero .icon{width:72px;height:72px;border-radius:16px;display:block;background:#fff}
-.ver{font-weight:400;opacity:.9}section{background:var(--card);border-radius:14px;padding:18px;margin:14px 0}
-.row{display:grid;grid-template-columns:150px 1fr auto;gap:10px;align-items:start;padding:9px 0;border-top:1px solid var(--line)}
-.row:first-of-type{border-top:0}.label{color:var(--muted)}.value{word-break:break-word}.act{text-align:right}
-@media (max-width:560px){.row{grid-template-columns:1fr auto}.label{grid-column:1/-1;font-size:13px;margin-bottom:-6px}}
-code{font-family:Consolas,Menlo,monospace;font-size:14px}.note{font-size:13px;margin-top:4px}.ok{color:#16a34a}.bad{color:#dc2626;font-weight:600}
-button.copy{border:1px solid var(--line);background:var(--soft);color:var(--text);border-radius:8px;padding:6px 12px;font-size:13px;cursor:pointer;white-space:nowrap}
-button.copy.done{background:#16a34a;color:#fff;border-color:#16a34a}
-.block-head{display:flex;justify-content:space-between;align-items:center;margin-top:16px}.block-head h3{margin:0}
-.block{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-top:8px;white-space:normal}
-.count{font-weight:400;font-size:12px;color:var(--muted)}.count.bad{color:#dc2626}
-.tag{display:inline-block;background:#ede9fe;color:#5b21b6;border-radius:999px;padding:1px 10px;margin:2px 4px 2px 0;font-size:12px}
-.warn{background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:10px;margin:8px 0}
-.download{display:flex;justify-content:space-between;gap:10px;padding:14px 16px;border-radius:12px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600}
-.download span{font-weight:400;opacity:.9}a{color:var(--accent)}
-.feature{width:100%;border-radius:10px;display:block}.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
-.shot{width:100%;border-radius:10px;border:1px solid var(--line);display:block}
-.commits,.releases{padding-left:18px;margin:0}.commits li{margin:4px 0}.checklist{list-style:none;padding:0;margin:0}
-.checklist li{padding:5px 0}.mark{display:inline-block;width:22px;font-weight:700}
-form label{display:block;margin:18px 0 6px;color:var(--muted)}
-input[type=password]{width:100%;padding:12px 14px;font-size:16px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text)}
-button.primary{margin-top:14px;width:100%;padding:13px;font-size:16px;font-weight:600;border:0;border-radius:10px;background:var(--accent);color:#fff;cursor:pointer}
-.error{color:#dc2626}footer{text-align:center;margin-top:24px;font-size:13px}
+:root{color-scheme:light dark;--text:#1d1d1f;--muted:rgba(60,60,67,.62);--glass:rgba(255,255,255,.45);--glass-2:rgba(255,255,255,.62);
+--edge:rgba(255,255,255,.7);--line:rgba(60,60,67,.12);--accent:#0a84ff;--ok:#1f9d55;--bad:#e5484d;--shadow:0 12px 40px rgba(40,50,110,.14)}
+@media (prefers-color-scheme:dark){:root{--text:#f5f5f7;--muted:rgba(235,235,245,.6);--glass:rgba(38,40,52,.42);--glass-2:rgba(70,72,90,.45);
+--edge:rgba(255,255,255,.16);--line:rgba(255,255,255,.09);--accent:#4aa3ff;--ok:#30d158;--bad:#ff6961;--shadow:0 12px 40px rgba(0,0,0,.5)}}
+*{box-sizing:border-box}main *{overflow-wrap:anywhere}
+html{min-height:100%}body{margin:0;min-height:100vh;color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;z-index:-1;background:
+radial-gradient(40% 50% at 8% 8%,#a5b4fc 0,transparent 70%),radial-gradient(35% 45% at 95% 5%,#f9a8d4 0,transparent 70%),
+radial-gradient(45% 50% at 85% 95%,#67e8f9 0,transparent 70%),radial-gradient(40% 45% at 5% 95%,#fde68a 0,transparent 70%),
+radial-gradient(30% 35% at 50% 50%,#c4b5fd 0,transparent 75%),#eef1f8}
+@media (prefers-color-scheme:dark){body::before{background:
+radial-gradient(40% 50% at 8% 8%,#3730a3 0,transparent 70%),radial-gradient(35% 45% at 95% 5%,#86198f 0,transparent 70%),
+radial-gradient(45% 50% at 85% 95%,#0e7490 0,transparent 70%),radial-gradient(40% 45% at 5% 95%,#92400e 0,transparent 70%),
+radial-gradient(30% 35% at 50% 50%,#4c1d95 0,transparent 75%),#08090f}}
+.glass{background:var(--glass);-webkit-backdrop-filter:blur(30px) saturate(180%);backdrop-filter:blur(30px) saturate(180%);
+border:1px solid var(--edge);border-radius:22px;box-shadow:inset 0 1px 0 rgba(255,255,255,.55),inset 0 0 0 .5px rgba(255,255,255,.12),var(--shadow)}
+main.report{max-width:1340px;margin:0 auto;padding:18px 18px 28px}main.narrow{max-width:400px;margin:0 auto;padding:14vh 16px 40px}
+.login{padding:28px}
+h1{margin:2px 0 0;font-size:24px;font-weight:700;letter-spacing:-.02em}
+h2{margin:0 0 6px;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}
+h3{margin:12px 0 6px;font-size:13px;font-weight:600}
+.eyebrow{margin:0;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:var(--muted)}
+.muted{color:var(--muted)}.ok{color:var(--ok)}.bad{color:var(--bad);font-weight:600}
+.hero{display:flex;align-items:center;gap:16px;padding:14px 18px;margin-bottom:12px}
+.hero .icon{width:60px;height:60px;border-radius:14px;display:block;box-shadow:0 4px 14px rgba(0,0,0,.15)}
+.icon.blank{background:var(--glass-2);border:1px solid var(--edge)}
+.hero .title{flex:1;min-width:0}.ver{font-weight:400;color:var(--muted)}
+.pills{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;background:var(--glass-2);border:1px solid var(--edge);font-size:12px;color:var(--text);text-decoration:none}
+.pill.link{color:var(--accent);margin:2px 4px 2px 0}
+.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
+.download{display:inline-flex;gap:8px;align-items:baseline;padding:9px 16px;border-radius:999px;color:#fff;text-decoration:none;font-weight:600;
+background:linear-gradient(180deg,#4aa3ff,#0a6cff);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px rgba(10,108,255,.35)}
+.download span{font-weight:400;opacity:.85;font-size:12px}
+.ghost{padding:8px 14px;border-radius:999px;background:var(--glass-2);border:1px solid var(--edge);color:var(--text);text-decoration:none;font-size:13px}
+.warn{padding:9px 14px;margin:0 0 10px;border-radius:14px;color:#8a5300;background:rgba(255,214,10,.28);font-size:13px}
+@media (prefers-color-scheme:dark){.warn{color:#ffd60a;background:rgba(255,214,10,.14)}}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+section{padding:12px 16px}
+.row{display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
+section h2+.row{border-top:0}.label{color:var(--muted);font-size:13px}
+code{font:12.5px/1.4 "SF Mono",Menlo,Consolas,monospace}.note{font-size:12px;margin-top:2px}
+button.copy{border:1px solid var(--edge);background:var(--glass-2);color:var(--accent);border-radius:999px;padding:3px 11px;font:600 12px/1.5 inherit;font-family:inherit;cursor:pointer;white-space:nowrap;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}
+button.copy:active{transform:scale(.96)}button.copy.done{background:var(--ok);border-color:var(--ok);color:#fff}
+.block-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px}.block-head h3{margin:0}
+section h2+.block-head{margin-top:2px}
+.block{margin-top:6px;padding:9px 12px;border-radius:14px;background:var(--glass-2);border:1px solid var(--edge);font-size:13.5px}
+.block.scroll{max-height:230px;overflow:auto}
+.count{font-weight:400;font-size:11.5px;color:var(--muted);text-transform:none;letter-spacing:0}.count.bad{color:var(--bad)}
+.tag{display:inline-block;padding:1px 9px;margin:1px 3px 1px 0;border-radius:999px;background:rgba(10,132,255,.14);color:var(--accent);font-size:12px}
+a{color:var(--accent)}
+.feature{width:100%;max-height:140px;object-fit:cover;border-radius:14px;display:block;border:1px solid var(--edge)}
+.strip{display:flex;gap:10px;overflow-x:auto;padding-bottom:4px;scroll-snap-type:x mandatory}
+.strip a{flex:none;scroll-snap-align:start}.shot{height:190px;width:auto;border-radius:14px;display:block;border:1px solid var(--edge)}
+.checklist{list-style:none;padding:0;margin:0;font-size:13px}
+.checklist li{display:flex;gap:8px;padding:3px 0}.mark{flex:none;width:16px;font-weight:700;text-align:center}
+details summary{cursor:pointer;font-weight:600;font-size:13px}
+.commits{padding-left:18px;margin:8px 0 0;font-size:12.5px}.others{margin-top:8px;font-size:13px}
+details+.others{border-top:1px solid var(--line);padding-top:8px}
+form label{display:block;margin:18px 0 6px;color:var(--muted);font-size:13px}
+input[type=password]{width:100%;padding:12px 14px;font-size:16px;border-radius:14px;border:1px solid var(--edge);background:var(--glass-2);color:var(--text);outline:none}
+input[type=password]:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(10,132,255,.25)}
+button.primary{margin-top:14px;width:100%;padding:12px;font:600 16px/1.2 inherit;font-family:inherit;border:0;border-radius:999px;color:#fff;cursor:pointer;
+background:linear-gradient(180deg,#4aa3ff,#0a6cff);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px rgba(10,108,255,.35)}
+.error{color:var(--bad)}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.hero{flex-wrap:wrap}.actions{width:100%;justify-content:flex-start}}
+@media (max-width:520px){main.report{padding:10px 10px 24px}.row{grid-template-columns:84px minmax(0,1fr) auto;gap:8px}.label{font-size:12px}
+.hero .icon{width:52px;height:52px}h1{font-size:21px}.shot{height:170px}}
 CSS;
 
 const JS = <<<'JS'
@@ -797,8 +844,8 @@ if (!logged_in($app)) {
 }
 if (!$rest) {
     $latest = latest_version($app);
-    $latest ? report_page($app, $latest) : layout($app['name'], '<main class="narrow"><h1>' . h($app['name'])
-        . '</h1><p class="muted">No release has been published yet.</p></main>');
+    $latest ? report_page($app, $latest) : layout($app['name'], '<main class="narrow"><div class="glass login"><h1>' . h($app['name'])
+        . '</h1><p class="muted">No release has been published yet.</p></div></main>');
 }
 if (count($rest) === 1) {
     report_page($app, $rest[0]);
