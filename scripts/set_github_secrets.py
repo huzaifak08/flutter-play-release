@@ -91,6 +91,32 @@ def gmail_values(report_to: str | None) -> dict[str, str]:
     return {k: vals[k] for k in keys}
 
 
+def site_values(package: str) -> dict[str, str]:
+    """REPORT_SITE_URL + REPORT_UPLOAD_TOKEN from the vault (report_site.py add-app)."""
+    env = Path.home() / "play-release-vault" / package / "report-site.env"
+    if not env.exists():
+        return {}
+    vals = {}
+    for raw in env.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    keys = ("REPORT_SITE_URL", "REPORT_UPLOAD_TOKEN")
+    return {k: vals[k] for k in keys} if all(vals.get(k) for k in keys) else {}
+
+
+def read_package(root: Path) -> str:
+    import re
+    for name in ("build.gradle.kts", "build.gradle"):
+        f = root / "android/app" / name
+        if f.exists():
+            m = re.search(r'applicationId\s*=?\s*["\']([^"\']+)', f.read_text(encoding="utf-8"))
+            if m:
+                return m.group(1)
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("project")
@@ -113,6 +139,12 @@ def main():
     }
     if not a.no_email:
         values.update(gmail_values(a.report_to))
+    site = site_values(read_package(root))
+    if site:
+        values.update(site)
+    else:
+        print("note: no report site entry in the vault (report_site.py add-app); "
+              "CI will email the full report")
 
     slug = repo_slug(root)
     s = requests.Session()

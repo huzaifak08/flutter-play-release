@@ -1,0 +1,809 @@
+<?php
+/*
+ * Release report site for flutter-play-release.
+ *
+ *   https://<your site>/apps/<app>             latest release report (password page first)
+ *   https://<your site>/apps/<app>/<version>   a specific release
+ *   POST /apps/api/upload                      CI or laptop uploads a report (per-app token)
+ *   POST /apps/api/apps                        create an app, or rotate its secrets (admin token)
+ *   GET  /apps/api/health                      PHP limits and free disk (admin token)
+ *
+ * public_html/apps/index.php (written by deploy.sh) defines REPORTS_STORAGE and
+ * REPORTS_BASE, then includes this file. Reports live in REPORTS_STORAGE,
+ * outside the web folder, and are only served after the password check.
+ * Passwords and tokens are stored as hashes only.
+ */
+declare(strict_types=1);
+
+const KEEP_AABS = 3;          // keep the .aab of the newest N releases per app
+const MAX_FAILS = 5;          // wrong passwords allowed per visitor per app...
+const LOCK_SECONDS = 900;     // ...in this window, then locked out until it ends
+const LOGIN_DAYS = 30;        // how long a correct password is remembered
+const MAX_REPORT_BYTES = 2 * 1024 * 1024;
+const ALLOWED_EXT = ['png', 'jpg', 'jpeg', 'webp', 'aab'];
+
+// --------------------------------------------------------------------------- //
+// Helpers
+// --------------------------------------------------------------------------- //
+
+function storage(string ...$parts): string
+{
+    return rtrim(REPORTS_STORAGE, '/') . ($parts ? '/' . implode('/', $parts) : '');
+}
+
+function read_json(string $path): ?array
+{
+    if (!is_file($path)) {
+        return null;
+    }
+    $data = json_decode((string)file_get_contents($path), true);
+    return is_array($data) ? $data : null;
+}
+
+function write_json(string $path, array $data): void
+{
+    if (!is_dir(dirname($path))) {
+        mkdir(dirname($path), 0700, true);
+    }
+    $tmp = $path . '.tmp' . bin2hex(random_bytes(4));
+    file_put_contents($tmp, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+    rename($tmp, $path);
+}
+
+function h(mixed $s): string
+{
+    return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function valid_slug(string $s): bool
+{
+    return (bool)preg_match('/^[a-z0-9][a-z0-9-]{0,62}$/', $s);
+}
+
+function valid_version(string $s): bool
+{
+    return (bool)preg_match('/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$/', $s);
+}
+
+function safe_file_name(string $s): ?string
+{
+    $s = basename($s);
+    $ext = strtolower(pathinfo($s, PATHINFO_EXTENSION));
+    return preg_match('/^[A-Za-z0-9][A-Za-z0-9._+-]{0,120}$/', $s) && in_array($ext, ALLOWED_EXT, true) ? $s : null;
+}
+
+function token_hash(string $token): string
+{
+    return hash('sha256', $token);
+}
+
+function new_token(): string
+{
+    return bin2hex(random_bytes(32));
+}
+
+/** 4 groups of 5 easy-to-read characters, about 98 bits: abcde-fghjk-mnpqr-stuvw */
+function new_password(): string
+{
+    $alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+    $groups = [];
+    for ($g = 0; $g < 4; $g++) {
+        $group = '';
+        for ($i = 0; $i < 5; $i++) {
+            $group .= $alphabet[random_int(0, strlen($alphabet) - 1)];
+        }
+        $groups[] = $group;
+    }
+    return implode('-', $groups);
+}
+
+function is_https(): bool
+{
+    return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+}
+
+function site_url(string $path = ''): string
+{
+    $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+    return (is_https() ? 'https://' : 'http://') . $host . rtrim(REPORTS_BASE, '/') . $path;
+}
+
+function json_out(int $code, array $data): never
+{
+    http_response_code($code);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function request_token(): string
+{
+    // Some Apache setups drop the Authorization header, so X-Report-Token works too.
+    $token = $_SERVER['HTTP_X_REPORT_TOKEN'] ?? '';
+    if ($token === '') {
+        $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+        if (preg_match('/^Bearer\s+(\S+)$/', $auth, $m)) {
+            $token = $m[1];
+        }
+    }
+    return trim($token);
+}
+
+function admin_config(): ?array
+{
+    return read_json(storage('admin.json'));
+}
+
+function require_admin(): void
+{
+    $admin = admin_config();
+    if (!$admin) {
+        json_out(503, ['error' => 'Not set up yet: run admin.php init in the hosting Terminal.']);
+    }
+    $token = request_token();
+    if ($token === '' || !hash_equals($admin['token_hash'], token_hash($token))) {
+        json_out(401, ['error' => 'Admin token missing or wrong.']);
+    }
+}
+
+function app_dir(string $slug): string
+{
+    return storage('apps', $slug);
+}
+
+function load_app(string $slug): ?array
+{
+    return valid_slug($slug) ? read_json(app_dir($slug) . '/app.json') : null;
+}
+
+function app_by_token(string $token): ?array
+{
+    if ($token === '') {
+        return null;
+    }
+    $hash = token_hash($token);
+    foreach (glob(storage('apps', '*', 'app.json')) ?: [] as $file) {
+        $app = read_json($file);
+        if ($app && hash_equals((string)($app['token_hash'] ?? ''), $hash)) {
+            return $app;
+        }
+    }
+    return null;
+}
+
+/** Characters, as Play Console counts them; works without the mbstring extension. */
+function char_len(string $s): int
+{
+    return function_exists('mb_strlen') ? mb_strlen($s, 'UTF-8') : (int)preg_match_all('/./su', $s);
+}
+
+function human_size(int $bytes): string
+{
+    foreach (['B', 'KB', 'MB', 'GB'] as $unit) {
+        if ($bytes < 1024 || $unit === 'GB') {
+            return $unit === 'B' ? "$bytes B" : sprintf('%.1f %s', $bytes, $unit);
+        }
+        $bytes /= 1024;
+    }
+    return "$bytes B";
+}
+
+function ini_bytes(string $key): int
+{
+    $v = trim((string)ini_get($key));
+    $n = (int)$v;
+    return match (strtolower(substr($v, -1))) {
+        'g' => $n * 1024 ** 3,
+        'm' => $n * 1024 ** 2,
+        'k' => $n * 1024,
+        default => $n,
+    };
+}
+
+function rrmdir(string $dir): void
+{
+    if (!is_dir($dir)) {
+        return;
+    }
+    foreach (scandir($dir) ?: [] as $f) {
+        if ($f === '.' || $f === '..') {
+            continue;
+        }
+        $p = "$dir/$f";
+        is_dir($p) && !is_link($p) ? rrmdir($p) : unlink($p);
+    }
+    rmdir($dir);
+}
+
+// --------------------------------------------------------------------------- //
+// Login: signed cookie per app, invalidated when the password changes
+// --------------------------------------------------------------------------- //
+
+function cookie_name(array $app): string
+{
+    return 'apps_' . str_replace('-', '_', $app['slug']);
+}
+
+function login_signature(array $app, int $expires): string
+{
+    $admin = admin_config();
+    return hash_hmac('sha256', $app['slug'] . '|' . $expires . '|' . $app['password_hash'], (string)($admin['cookie_secret'] ?? ''));
+}
+
+function logged_in(array $app): bool
+{
+    $cookie = $_COOKIE[cookie_name($app)] ?? '';
+    if (!preg_match('/^(\d+)\.([0-9a-f]{64})$/', $cookie, $m)) {
+        return false;
+    }
+    return (int)$m[1] > time() && hash_equals(login_signature($app, (int)$m[1]), $m[2]);
+}
+
+function set_login_cookie(array $app, bool $on): void
+{
+    $expires = $on ? time() + LOGIN_DAYS * 86400 : time() - 3600;
+    setcookie(cookie_name($app), $on ? $expires . '.' . login_signature($app, $expires) : '', [
+        'expires' => $expires,
+        'path' => rtrim(REPORTS_BASE, '/') . '/' . $app['slug'],
+        'secure' => is_https(),
+        'httponly' => true,
+        'samesite' => 'Lax',
+    ]);
+}
+
+function limit_file(array $app): string
+{
+    return storage('ratelimit', hash('sha256', ($_SERVER['REMOTE_ADDR'] ?? '?') . '|' . $app['slug']) . '.json');
+}
+
+function lock_remaining(array $app): int
+{
+    $r = read_json(limit_file($app));
+    if (!$r || time() - $r['first'] > LOCK_SECONDS || $r['count'] < MAX_FAILS) {
+        return 0;
+    }
+    return LOCK_SECONDS - (time() - $r['first']);
+}
+
+function record_failure(array $app): void
+{
+    $file = limit_file($app);
+    $r = read_json($file);
+    if (!$r || time() - $r['first'] > LOCK_SECONDS) {
+        $r = ['first' => time(), 'count' => 0];
+    }
+    $r['count']++;
+    write_json($file, $r);
+}
+
+// --------------------------------------------------------------------------- //
+// Releases
+// --------------------------------------------------------------------------- //
+
+function release_dir(array $app, string $version): string
+{
+    return app_dir($app['slug']) . '/releases/' . $version;
+}
+
+/** Newest first: [version => uploaded timestamp] */
+function releases(array $app): array
+{
+    $out = [];
+    foreach (glob(app_dir($app['slug']) . '/releases/*/report.json') ?: [] as $file) {
+        $r = read_json($file);
+        if ($r) {
+            $out[basename(dirname($file))] = (int)($r['uploaded'] ?? filemtime($file));
+        }
+    }
+    arsort($out);
+    return $out;
+}
+
+function prune_bundles(array $app): void
+{
+    $i = 0;
+    foreach (array_keys(releases($app)) as $version) {
+        if ($i++ < KEEP_AABS) {
+            continue;
+        }
+        foreach (glob(release_dir($app, $version) . '/files/*.aab') ?: [] as $aab) {
+            unlink($aab);
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// API
+// --------------------------------------------------------------------------- //
+
+function api(string $action, string $method): never
+{
+    header('X-Robots-Tag: noindex, nofollow');
+    if ($action === 'health' && $method === 'GET') {
+        require_admin();
+        json_out(200, [
+            'ok' => true,
+            'php' => PHP_VERSION,
+            'upload_max_filesize' => ini_get('upload_max_filesize'),
+            'post_max_size' => ini_get('post_max_size'),
+            'memory_limit' => ini_get('memory_limit'),
+            'max_execution_time' => ini_get('max_execution_time'),
+            'disk_free' => human_size((int)disk_free_space(storage())),
+            'apps' => count(glob(storage('apps', '*', 'app.json')) ?: []),
+        ]);
+    }
+    if ($action === 'apps' && $method === 'POST') {
+        require_admin();
+        api_create_app();
+    }
+    if ($action === 'upload' && $method === 'POST') {
+        api_upload();
+    }
+    json_out(404, ['error' => 'Unknown API call.']);
+}
+
+function api_create_app(): never
+{
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in)) {
+        json_out(400, ['error' => 'Send a JSON body: {"slug", "name", "package", "rotate"}.']);
+    }
+    $slug = strtolower(trim((string)($in['slug'] ?? '')));
+    $name = trim((string)($in['name'] ?? ''));
+    $package = trim((string)($in['package'] ?? ''));
+    if (!valid_slug($slug) || $name === '' || !preg_match('/^[A-Za-z0-9_.]+$/', $package)) {
+        json_out(400, ['error' => 'Need slug (a-z, 0-9, -), name and package.']);
+    }
+    $existing = load_app($slug);
+    if ($existing && $existing['package'] !== $package) {
+        json_out(409, ['error' => "The address /$slug is already used by {$existing['package']}. Pick another slug."]);
+    }
+    if ($existing && empty($in['rotate'])) {
+        json_out(200, ['exists' => true, 'url' => site_url("/$slug"),
+            'note' => 'App already exists; its password and upload token are unchanged. Send rotate=true for new ones.']);
+    }
+    $password = new_password();
+    $token = new_token();
+    write_json(app_dir($slug) . '/app.json', [
+        'slug' => $slug,
+        'name' => $name,
+        'package' => $package,
+        'password_hash' => password_hash($password, PASSWORD_DEFAULT),
+        'token_hash' => token_hash($token),
+        'created' => $existing['created'] ?? gmdate('c'),
+        'rotated' => $existing ? gmdate('c') : null,
+    ]);
+    json_out($existing ? 200 : 201, [
+        'created' => !$existing,
+        'rotated' => (bool)$existing,
+        'url' => site_url("/$slug"),
+        'password' => $password,
+        'upload_token' => $token,
+    ]);
+}
+
+function api_upload(): never
+{
+    $length = (int)($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if ($length > ini_bytes('post_max_size')) {
+        json_out(413, ['error' => 'Upload is larger than post_max_size (' . ini_get('post_max_size') . ').']);
+    }
+    $app = app_by_token(request_token());
+    if (!$app) {
+        json_out(401, ['error' => 'Upload token missing or wrong.']);
+    }
+    $version = (string)($_POST['version'] ?? '');
+    $reportJson = (string)($_POST['report'] ?? '');
+    if (!valid_version($version)) {
+        json_out(400, ['error' => 'Missing or invalid version.']);
+    }
+    if ($reportJson === '' || strlen($reportJson) > MAX_REPORT_BYTES) {
+        json_out(400, ['error' => 'Missing or oversized report.']);
+    }
+    $report = json_decode($reportJson, true);
+    if (!is_array($report)) {
+        json_out(400, ['error' => 'report is not valid JSON.']);
+    }
+
+    // Stage everything, then swap it in, so a failed upload never leaves half a release.
+    $final = release_dir($app, $version);
+    $stage = $final . '.upload-' . bin2hex(random_bytes(4));
+    mkdir($stage . '/files', 0700, true);
+    $stored = [];
+    $uploads = $_FILES['files'] ?? null;
+    if ($uploads && is_array($uploads['name'])) {
+        foreach ($uploads['name'] as $i => $original) {
+            $err = $uploads['error'][$i];
+            if ($err === UPLOAD_ERR_NO_FILE) {
+                continue;
+            }
+            if ($err !== UPLOAD_ERR_OK) {
+                rrmdir($stage);
+                $why = in_array($err, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                    ? 'larger than upload_max_filesize (' . ini_get('upload_max_filesize') . ')' : "upload error $err";
+                json_out(413, ['error' => "$original: $why"]);
+            }
+            $name = safe_file_name((string)$original);
+            if (!$name) {
+                rrmdir($stage);
+                json_out(400, ['error' => "File not allowed: $original"]);
+            }
+            move_uploaded_file($uploads['tmp_name'][$i], "$stage/files/$name");
+            $stored[$name] = filesize("$stage/files/$name");
+        }
+    }
+    // Keep only file entries that were actually uploaded, with their real size.
+    $files = [];
+    foreach ((array)($report['files'] ?? []) as $f) {
+        $name = is_array($f) ? (string)($f['name'] ?? '') : '';
+        if (isset($stored[$name])) {
+            $f['size'] = $stored[$name];
+            $files[] = $f;
+        }
+    }
+    $report['files'] = $files;
+    $report['version'] = $version;
+    $report['uploaded'] = time();
+    write_json("$stage/report.json", $report);
+
+    if (is_dir($final)) {
+        rrmdir($final);
+    }
+    rename($stage, $final);
+    file_put_contents(app_dir($app['slug']) . '/latest.txt', $version, LOCK_EX);
+    prune_bundles($app);
+    json_out(201, [
+        'url' => site_url("/{$app['slug']}"),
+        'release_url' => site_url("/{$app['slug']}/" . rawurlencode($version)),
+        'files' => count($files),
+    ]);
+}
+
+// --------------------------------------------------------------------------- //
+// Pages
+// --------------------------------------------------------------------------- //
+
+function layout(string $title, string $body, int $code = 200): never
+{
+    http_response_code($code);
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: private, no-store');
+    header("Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+    echo '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        . '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        . '<meta name="robots" content="noindex, nofollow"><title>' . h($title) . '</title>'
+        . '<style>' . CSS . '</style></head><body>' . $body . '<script>' . JS . '</script></body></html>';
+    exit;
+}
+
+function not_found(): never
+{
+    layout('Not found', '<main class="narrow"><h1>Not found</h1><p class="muted">There is nothing at this address.</p></main>', 404);
+}
+
+function login_page(array $app, string $error, int $code = 200): never
+{
+    $wait = lock_remaining($app);
+    $form = $wait
+        ? '<p class="error">Too many wrong passwords. Try again in ' . ceil($wait / 60) . ' minutes.</p>'
+        : '<form method="post" action="' . h(rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/login') . '">'
+        . '<input type="hidden" name="next" value="' . h($_SERVER['REQUEST_URI'] ?? '') . '">'
+        . '<label for="pw">Password</label>'
+        . '<input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>'
+        . ($error ? '<p class="error">' . h($error) . '</p>' : '')
+        . '<button type="submit" class="primary">Open report</button></form>';
+    layout($app['name'] . ' release report', '<main class="narrow"><p class="eyebrow">RELEASE REPORT</p>'
+        . '<h1>' . h($app['name']) . '</h1>' . $form . '</main>', $code);
+}
+
+function handle_login(array $app): never
+{
+    if (lock_remaining($app)) {
+        login_page($app, '', 429);
+    }
+    if (!password_verify((string)($_POST['password'] ?? ''), $app['password_hash'])) {
+        record_failure($app);
+        usleep(400000);
+        login_page($app, 'Wrong password.', 401);
+    }
+    @unlink(limit_file($app));
+    set_login_cookie($app, true);
+    $prefix = rtrim(REPORTS_BASE, '/') . '/' . $app['slug'];
+    $next = (string)($_POST['next'] ?? '');
+    $path = (string)parse_url($next, PHP_URL_PATH);
+    $target = str_starts_with($path, $prefix) && !str_ends_with($path, '/login') ? $path : $prefix;
+    header('Location: ' . $target, true, 303);
+    exit;
+}
+
+function copy_button(string $text, string $label = 'Copy'): string
+{
+    return '<button type="button" class="copy" data-copy="' . h($text) . '">' . h($label) . '</button>';
+}
+
+function row(string $label, string $valueHtml, ?string $copy = null): string
+{
+    return '<div class="row"><div class="label">' . h($label) . '</div><div class="value">' . $valueHtml . '</div>'
+        . '<div class="act">' . ($copy !== null && $copy !== '' ? copy_button($copy) : '') . '</div></div>';
+}
+
+function file_url(array $app, string $version, string $name): string
+{
+    return rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/' . rawurlencode($version) . '/file/' . rawurlencode($name);
+}
+
+function report_page(array $app, string $version): never
+{
+    if (!valid_version($version)) {
+        not_found();
+    }
+    $r = read_json(release_dir($app, $version) . '/report.json');
+    if (!$r) {
+        not_found();
+    }
+    $dir = release_dir($app, $version) . '/files';
+    $files = array_values(array_filter((array)($r['files'] ?? []), fn($f) => is_file($dir . '/' . ($f['name'] ?? ''))));
+    $byKind = [];
+    foreach ($files as $f) {
+        $byKind[$f['kind'] ?? 'other'][] = $f;
+    }
+    $img = fn(array $f, string $cls) => '<a href="' . h(file_url($app, $version, $f['name'])) . '" target="_blank" rel="noopener">'
+        . '<img class="' . $cls . '" src="' . h(file_url($app, $version, $f['name'])) . '" alt="' . h($f['label'] ?? $f['name']) . '" loading="lazy"></a>';
+
+    $l = (array)($r['listing'] ?? []);
+    $limits = (array)($r['limits'] ?? []);
+    $sa = (array)($r['service_account'] ?? []);
+    $track = (string)($r['track'] ?? ($l['release_track'] ?? ''));
+    $out = '<main>';
+
+    // Header
+    $icon = isset($byKind['icon'][0]) ? $img($byKind['icon'][0], 'icon') : '';
+    $out .= '<header class="hero">' . $icon . '<div><p class="eyebrow">RELEASE REPORT</p><h1>'
+        . h($r['app_name'] ?? $app['name']) . ' <span class="ver">' . h($r['version_name'] ?? $version) . '</span></h1>'
+        . '<p class="muted">' . ($track !== '' ? 'Track: <b>' . h($track) . '</b> · ' : '')
+        . 'Published ' . h(gmdate('j M Y, H:i', (int)($r['uploaded'] ?? time()))) . ' UTC</p></div></header>';
+
+    foreach ((array)($r['warnings'] ?? []) as $w) {
+        $out .= '<div class="warn">&#9888; ' . h($w) . '</div>';
+    }
+
+    // Key details
+    $saNote = (string)($sa['note'] ?? '');
+    $saClass = ($sa['access'] ?? null) === true ? 'ok' : (($sa['access'] ?? null) === false ? 'bad' : 'muted');
+    $out .= '<section><h2>App details</h2>'
+        . row('App name', h($r['app_name'] ?? ''), (string)($r['app_name'] ?? ''))
+        . row('Package name', '<code>' . h($r['package'] ?? '') . '</code>', (string)($r['package'] ?? ''))
+        . row('Version', h($r['version_name'] ?? $version), (string)($r['version_name'] ?? $version))
+        . row('Build number (versionCode)', h($r['build'] ?? ''), (string)($r['build'] ?? ''))
+        . row('Play service account', ($sa['email'] ?? '') !== ''
+            ? '<code>' . h($sa['email']) . '</code><div class="note ' . $saClass . '">' . h($saNote) . '</div>'
+            : '<span class="muted">' . h($saNote ?: 'not set') . '</span>', (string)($sa['email'] ?? ''))
+        . '</section>';
+
+    // Downloads
+    $out .= '<section><h2>Downloads</h2>';
+    $aab = $byKind['aab'][0] ?? null;
+    if ($aab) {
+        $out .= '<a class="download" href="' . h(file_url($app, $version, $aab['name'])) . '">&#11015; '
+            . h($aab['name']) . ' <span>' . h(human_size((int)$aab['size'])) . '</span></a>';
+    } else {
+        $out .= '<p class="muted">The app bundle isn\'t stored for this release'
+            . (isset($r['bundle_note']) ? ' (' . h($r['bundle_note']) . ')' : ' (only the newest ' . KEEP_AABS . ' are kept)') . '.</p>';
+    }
+    if (!empty($r['github_release_url'])) {
+        $out .= '<p><a href="' . h($r['github_release_url']) . '" target="_blank" rel="noopener">GitHub Release</a>'
+            . ' <span class="muted">(needs access to the repo)</span></p>';
+    }
+    $out .= '</section>';
+
+    // Store listing
+    if ($l) {
+        $counter = function (string $key, string $text) use ($limits): string {
+            $limit = (int)($limits[$key][1] ?? 0);
+            if (!$limit) {
+                return '';
+            }
+            $len = char_len($text);
+            return ' <span class="count' . ($len > $limit ? ' bad' : '') . '">' . $len . ' / ' . $limit . '</span>';
+        };
+        $policy = (string)($l['privacy_policy_url'] ?? '');
+        $tags = implode(' ', array_map(fn($t) => '<span class="tag">' . h($t) . '</span>', (array)($l['tags'] ?? [])));
+        $out .= '<section><h2>Store listing</h2>'
+            . row('Title', '<b>' . h($l['app_name'] ?? '') . '</b>' . $counter('app_name', (string)($l['app_name'] ?? '')), (string)($l['app_name'] ?? ''))
+            . row('Category', h($l['category'] ?? ''), (string)($l['category'] ?? ''))
+            . row('Tags', $tags ?: '<span class="muted">none</span>', implode(', ', (array)($l['tags'] ?? [])))
+            . row('Contact email', h($l['contact_email'] ?? ''), (string)($l['contact_email'] ?? ''))
+            . row('Privacy policy', $policy !== '' ? '<a href="' . h($policy) . '" target="_blank" rel="noopener">' . h($policy) . '</a>'
+                : '<span class="muted">not set</span>', $policy)
+            . row('Release track', h($l['release_track'] ?? ''), null);
+        foreach (['short_description', 'full_description', 'release_notes'] as $key) {
+            $text = (string)($l[$key] ?? '');
+            $title = (string)($limits[$key][0] ?? ucfirst(str_replace('_', ' ', $key)));
+            $out .= '<div class="block-head"><h3>' . h($title) . $counter($key, $text) . '</h3>'
+                . ($text !== '' ? copy_button($text) : '') . '</div>'
+                . '<div class="block">' . ($text !== '' ? nl2br(h($text)) : '<span class="muted">empty</span>') . '</div>';
+        }
+        $out .= '</section>';
+    }
+
+    // Graphics
+    $graphics = '';
+    if (isset($byKind['feature'][0])) {
+        $graphics .= '<h3>Feature graphic</h3>' . $img($byKind['feature'][0], 'feature');
+    }
+    foreach (['phone' => 'Phone screenshots', 'foldable' => 'Foldable screenshots'] as $kind => $title) {
+        if (!empty($byKind[$kind])) {
+            $graphics .= '<h3>' . $title . ' (' . count($byKind[$kind]) . ')</h3><div class="shots">'
+                . implode('', array_map(fn($f) => $img($f, 'shot'), $byKind[$kind])) . '</div>';
+        }
+    }
+    if ($graphics !== '') {
+        $out .= '<section><h2>Store graphics</h2><p class="muted">Tap an image to open it full size, then save it.</p>' . $graphics . '</section>';
+    }
+
+    // Changes
+    $commits = (array)($r['commits'] ?? []);
+    if ($commits) {
+        $out .= '<section><h2>' . h($r['changelog_title'] ?? 'Changes') . '</h2><ul class="commits">'
+            . implode('', array_map(fn($c) => '<li><code>' . h($c) . '</code></li>', $commits)) . '</ul></section>';
+    }
+
+    // Checklist
+    $marks = [true => ['&#10003;', 'ok'], false => ['&#10007;', 'bad']];
+    $items = '';
+    foreach ((array)($r['checklist'] ?? []) as $c) {
+        $done = $c['done'] ?? null;
+        [$mark, $cls] = $done === null ? ['&#9675;', 'muted'] : $marks[(bool)$done];
+        $items .= '<li><span class="mark ' . $cls . '">' . $mark . '</span>' . h($c['text'] ?? '') . '</li>';
+    }
+    if ($items !== '') {
+        $out .= '<section><h2>Play Console checklist</h2><ul class="checklist">' . $items . '</ul></section>';
+    }
+
+    // Other releases
+    $others = array_filter(array_keys(releases($app)), fn($v) => $v !== $version);
+    if ($others) {
+        $out .= '<section><h2>Other releases</h2><ul class="releases">' . implode('', array_map(
+            fn($v) => '<li><a href="' . h(rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/' . rawurlencode($v)) . '">' . h($v) . '</a></li>',
+            array_slice($others, 0, 20))) . '</ul></section>';
+    }
+
+    $out .= '<footer><a href="' . h(rtrim(REPORTS_BASE, '/') . '/' . $app['slug'] . '/logout') . '">Sign out</a></footer></main>';
+    layout(($r['app_name'] ?? $app['name']) . ' ' . $version, $out);
+}
+
+function serve_file(array $app, string $version, string $name): never
+{
+    $name = safe_file_name($name);
+    if (!$name || !valid_version($version)) {
+        not_found();
+    }
+    $path = release_dir($app, $version) . '/files/' . $name;
+    if (!is_file($path)) {
+        not_found();
+    }
+    $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    $types = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'webp' => 'image/webp',
+        'aab' => 'application/octet-stream'];
+    header('Content-Type: ' . $types[$ext]);
+    header('Content-Length: ' . filesize($path));
+    header('Cache-Control: private, max-age=3600');
+    header('Content-Disposition: ' . ($ext === 'aab' ? 'attachment' : 'inline') . '; filename="' . $name . '"');
+    readfile($path);
+    exit;
+}
+
+function latest_version(array $app): ?string
+{
+    $v = trim((string)@file_get_contents(app_dir($app['slug']) . '/latest.txt'));
+    return $v !== '' ? $v : (array_key_first(releases($app)) ?: null);
+}
+
+// --------------------------------------------------------------------------- //
+// Styles and script
+// --------------------------------------------------------------------------- //
+
+const CSS = <<<'CSS'
+:root{color-scheme:light dark;--bg:#f3f4f6;--card:#fff;--text:#111827;--muted:#6b7280;--line:#e5e7eb;--accent:#7c5cff;--soft:#f9fafb}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1020;--card:#151b2e;--text:#f3f4f6;--muted:#9ca3af;--line:#263049;--soft:#1b2238}}
+*{box-sizing:border-box}main *{overflow-wrap:anywhere}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",Roboto,Arial,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 16px 48px}main.narrow{max-width:420px;padding-top:12vh}
+h1{margin:4px 0;font-size:26px}h2{font-size:17px;margin:0 0 10px}h3{font-size:15px;margin:16px 0 8px}
+.eyebrow{margin:0;font-size:12px;letter-spacing:2px;color:var(--muted)}.muted{color:var(--muted)}
+.hero{display:flex;gap:16px;align-items:center;padding:20px;border-radius:16px;color:#fff;background:linear-gradient(135deg,#7c5cff,#22d3ee);margin-bottom:16px}
+.hero .eyebrow,.hero .muted{color:rgba(255,255,255,.85)}.hero .icon{width:72px;height:72px;border-radius:16px;display:block;background:#fff}
+.ver{font-weight:400;opacity:.9}section{background:var(--card);border-radius:14px;padding:18px;margin:14px 0}
+.row{display:grid;grid-template-columns:150px 1fr auto;gap:10px;align-items:start;padding:9px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:0}.label{color:var(--muted)}.value{word-break:break-word}.act{text-align:right}
+@media (max-width:560px){.row{grid-template-columns:1fr auto}.label{grid-column:1/-1;font-size:13px;margin-bottom:-6px}}
+code{font-family:Consolas,Menlo,monospace;font-size:14px}.note{font-size:13px;margin-top:4px}.ok{color:#16a34a}.bad{color:#dc2626;font-weight:600}
+button.copy{border:1px solid var(--line);background:var(--soft);color:var(--text);border-radius:8px;padding:6px 12px;font-size:13px;cursor:pointer;white-space:nowrap}
+button.copy.done{background:#16a34a;color:#fff;border-color:#16a34a}
+.block-head{display:flex;justify-content:space-between;align-items:center;margin-top:16px}.block-head h3{margin:0}
+.block{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-top:8px;white-space:normal}
+.count{font-weight:400;font-size:12px;color:var(--muted)}.count.bad{color:#dc2626}
+.tag{display:inline-block;background:#ede9fe;color:#5b21b6;border-radius:999px;padding:1px 10px;margin:2px 4px 2px 0;font-size:12px}
+.warn{background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:10px;margin:8px 0}
+.download{display:flex;justify-content:space-between;gap:10px;padding:14px 16px;border-radius:12px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600}
+.download span{font-weight:400;opacity:.9}a{color:var(--accent)}
+.feature{width:100%;border-radius:10px;display:block}.shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:10px}
+.shot{width:100%;border-radius:10px;border:1px solid var(--line);display:block}
+.commits,.releases{padding-left:18px;margin:0}.commits li{margin:4px 0}.checklist{list-style:none;padding:0;margin:0}
+.checklist li{padding:5px 0}.mark{display:inline-block;width:22px;font-weight:700}
+form label{display:block;margin:18px 0 6px;color:var(--muted)}
+input[type=password]{width:100%;padding:12px 14px;font-size:16px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text)}
+button.primary{margin-top:14px;width:100%;padding:13px;font-size:16px;font-weight:600;border:0;border-radius:10px;background:var(--accent);color:#fff;cursor:pointer}
+.error{color:#dc2626}footer{text-align:center;margin-top:24px;font-size:13px}
+CSS;
+
+const JS = <<<'JS'
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('button.copy');
+  if (!b) return;
+  const text = b.getAttribute('data-copy');
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (err) {
+    const t = document.createElement('textarea');
+    t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
+    document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove();
+  }
+  const old = b.textContent;
+  b.textContent = 'Copied'; b.classList.add('done');
+  setTimeout(() => { b.textContent = old; b.classList.remove('done'); }, 1500);
+});
+JS;
+
+// --------------------------------------------------------------------------- //
+// Router
+// --------------------------------------------------------------------------- //
+
+header('X-Robots-Tag: noindex, nofollow');
+header('Referrer-Policy: no-referrer');
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+
+$path = (string)(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
+$base = rtrim(REPORTS_BASE, '/');
+if ($base !== '' && str_starts_with($path, $base)) {
+    $path = substr($path, strlen($base));
+}
+$seg = array_values(array_map('rawurldecode', array_filter(explode('/', $path), 'strlen')));
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+if (!$seg || $seg === ['index.php']) {
+    not_found();
+}
+if ($seg[0] === 'api') {
+    api($seg[1] ?? '', $method);
+}
+$app = load_app($seg[0]);
+if (!$app) {
+    not_found();
+}
+$rest = array_slice($seg, 1);
+if ($rest === ['login'] && $method === 'POST') {
+    handle_login($app);
+}
+if ($rest === ['logout']) {
+    set_login_cookie($app, false);
+    header('Location: ' . $base . '/' . $app['slug'], true, 303);
+    exit;
+}
+if (!logged_in($app)) {
+    login_page($app, '');
+}
+if (!$rest) {
+    $latest = latest_version($app);
+    $latest ? report_page($app, $latest) : layout($app['name'], '<main class="narrow"><h1>' . h($app['name'])
+        . '</h1><p class="muted">No release has been published yet.</p></main>');
+}
+if (count($rest) === 1) {
+    report_page($app, $rest[0]);
+}
+if (count($rest) === 3 && $rest[1] === 'file') {
+    serve_file($app, $rest[0], $rest[2]);
+}
+not_found();

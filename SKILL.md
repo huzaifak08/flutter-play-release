@@ -258,7 +258,9 @@ Only as agreed in Phase 1:
 3. Secrets: `GITHUB_TOKEN=... python $SKILL/scripts/set_github_secrets.py . <key.json> [--report-to a@x.com,b@y.com]`
    (needs `pip install pynacl requests`; ask before installing). It also sets
    the 3 Gmail secrets from `~/.play-release/gmail.env` when that file exists, so
-   CI emails each release (pass `--report-to` for the Phase 1 recipients). Without
+   CI emails each release (pass `--report-to` for the Phase 1 recipients), and
+   REPORT_SITE_URL + REPORT_UPLOAD_TOKEN when the app is on the report site
+   (Phase 11, so register the app there first). Without
    a token, give the user the table of secrets (5 required, 3 optional email) and
    this PowerShell one-liner:
    `[Convert]::ToBase64String([IO.File]::ReadAllBytes("android\app\upload-keystore.jks")) | Set-Clipboard`
@@ -312,6 +314,18 @@ app. Skip it only if the user chose not to push in Phase 1.
 
 ## Phase 11 — Email report
 
+**Report site first.** When `~/.play-release/report-site.env` exists (the
+user's own password-protected site, see `$SKILL/server/README.md`), register the
+app once: `python $SKILL/scripts/report_site.py add-app .`. It prints the page
+link (e.g. `https://huzaifakhan.com/apps/tippora`) and saves the page password
+and the app's upload token in `~/play-release-vault/<package>/report-site.env`.
+Never print the password into the chat; tell the user where it is saved and that
+they send it to the client once, outside the email. Then (re)run
+`set_github_secrets.py` so CI publishes too. From then on every report is
+published to the site with copy buttons, graphics and the `.aab`, and the email
+is a short notice with the link. If publishing fails the full email goes out
+instead. `--full-email` forces the old full email.
+
 From the project folder:
 `python $SKILL/scripts/send_release_email.py --no-bump --service-account <key.json> [--to a@x.com,b@y.com]`.
 The report shows the Play service account email (the key's `client_email`) and
@@ -341,6 +355,8 @@ Tell the user, briefly:
 
 | Symptom | Cause and fix |
 |---|---|
+| Report site: `HTTP 413` or "larger than upload_max_filesize" | Raise `upload_max_filesize` and `post_max_size` in cPanel → MultiPHP INI Editor (128M), then `report_site.py health`. |
+| Report site: "expected JSON, got ..." | The site isn't installed at REPORT_SITE_URL, or `.htaccess` rewriting is off. Rerun `server/deploy.sh` in the hosting Terminal. |
 | `BoxConstraints has a negative minimum width` on launch | The first frame can be 0 px wide. Clamp computed widths with `math.max(0, …)`. |
 | Play: "Only releases with status draft may be created on draft app" | No release has been rolled out yet. Run the workflow by hand with status `draft`, or roll out the manual internal release first. |
 | API 403 "has not been used in project" | Enable the Play Developer API in that Cloud project and wait a few minutes. |

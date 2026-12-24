@@ -11,6 +11,11 @@ Typical use:
     python scripts/send_release_email.py --dry-run      # preview, no changes
     python scripts/send_release_email.py --no-bump      # resend after a failure
 
+When the report site is set up for the app (see report_site.py: REPORT_SITE_URL
+and REPORT_UPLOAD_TOKEN), the full report is published there behind the app's
+password and the email is a short notice with the link. --full-email sends the
+old full email instead; if publishing fails, the full email is sent anyway.
+
 Store assets are picked up from `store/android/` (PNG only):
     512x512 PNG    -> Play Store app icon
     1024x500 PNG   -> feature graphic
@@ -765,6 +770,123 @@ def build_message(r: Report, sender: str, recipient: str) -> EmailMessage:
     return msg
 
 
+# --------------------------------------------------------------------------- #
+# Report site: publish the full report, email a short notice with the link
+# --------------------------------------------------------------------------- #
+
+def site_files(r: Report) -> list[tuple[Path, str, str, str]]:
+    """(path, name on the site, kind, label) for everything the page shows."""
+    f = r.files
+    out: list[tuple[Path, str, str, str]] = []
+    if f.icon:
+        out.append((f.icon, "icon.png", "icon", "App icon 512x512"))
+    if f.feature_graphic:
+        out.append((f.feature_graphic, "feature-graphic.png", "feature", "Feature graphic 1024x500"))
+    out += [(p, f"phone-{p.name}", "phone", "Phone screenshot") for p in f.screenshots]
+    out += [(p, f"foldable-{p.name}", "foldable", "Foldable screenshot") for p in f.foldable]
+    if AAB_PATH.exists() and not r.aab_stale:
+        out.append((AAB_PATH, f"{r.app_name.replace(' ', '_')}_{r.version.new}.aab", "aab",
+                    "Release app bundle"))
+    import report_site
+    return [(p, report_site.safe_name(n), k, l) for p, n, k, l in out]
+
+
+def site_payload(r: Report, files: list[tuple[Path, str, str, str]]) -> dict:
+    listing = r.listing or {}
+    return {
+        "app_name": r.app_name,
+        "package": r.package,
+        "version_name": r.version.new.split("+")[0],
+        "build": r.version.new_build,
+        "track": os.environ.get("RELEASE_TRACK") or listing.get("release_track", ""),
+        "warnings": r.warnings,
+        "service_account": {"email": r.service_account, "access": r.service_account_access,
+                            "note": r.service_account_note},
+        "listing": listing,
+        "limits": {k: list(v) for k, v in PLAY_LIMITS.items()},
+        "changelog_title": r.changelog_title,
+        "commits": r.commits,
+        "checklist": [{"done": d, "text": t} for d, t in r.checklist()],
+        "github_release_url": os.environ.get("GITHUB_RELEASE_URL", ""),
+        "files": [{"name": n, "kind": k, "label": l} for _, n, k, l in files],
+    }
+
+
+def render_short_text(r: Report, url: str) -> str:
+    lines = [f"{r.app_name} {r.version.new} ({r.package})", ""]
+    lines += [f"! {w}" for w in r.warnings] + ([""] if r.warnings else [])
+    lines += [f"Open the release report: {url}",
+              "It has the store listing with copy buttons, graphics, the app bundle and the "
+              "Play Console checklist. Use the password you were given for this app.", "",
+              f"Play service account: {r.service_account or '(not set)'}",
+              f"  {r.service_account_note}"]
+    return "\n".join(lines) + "\n"
+
+
+def render_short_html(r: Report, url: str) -> str:
+    e = html.escape
+    warnings = "".join(
+        f'<div style="background:#fef3c7;color:#92400e;padding:10px 14px;border-radius:8px;'
+        f'margin:0 0 8px">&#9888; {e(w)}</div>' for w in r.warnings)
+    sa_color = {True: "#16a34a", False: "#dc2626", None: "#6b7280"}[r.service_account_access]
+    track = (r.listing or {}).get("release_track") or os.environ.get("RELEASE_TRACK", "")
+    return f"""<!doctype html>
+<html><body style="margin:0;background:#f3f4f6;font-family:Segoe UI,Roboto,Arial,sans-serif;color:#111827">
+<div style="max-width:560px;margin:24px auto;background:#ffffff;border-radius:16px;overflow:hidden">
+  <div style="background:linear-gradient(135deg,#7c5cff,#22d3ee);background-color:#7c5cff;padding:28px 32px;color:#ffffff">
+    <div style="font-size:12px;letter-spacing:2px;opacity:.85">RELEASE REPORT</div>
+    <div style="font-size:26px;font-weight:700;margin-top:4px">{e(r.app_name)} {e(r.version.new)}</div>
+    <div style="font-size:13px;opacity:.9;margin-top:4px">{e(r.package)}{(' &middot; ' + e(track)) if track else ''}</div>
+  </div>
+  <div style="padding:24px 32px 32px;font-size:14px">
+    {warnings}
+    <p style="margin:0 0 18px">The full report is ready: store listing with copy buttons, graphics,
+    the app bundle and the Play Console checklist.</p>
+    <a href="{e(url)}" style="display:block;text-align:center;background:#7c5cff;color:#ffffff;
+       text-decoration:none;font-weight:600;font-size:16px;padding:14px;border-radius:10px">Open release report</a>
+    <p style="color:#6b7280;font-size:12px;margin:10px 0 22px;text-align:center">Use the password you were given for this app.</p>
+    <div style="border-top:1px solid #e5e7eb;padding-top:14px">
+      <div style="color:#6b7280;font-size:12px">Play service account</div>
+      <div><code>{e(r.service_account or '(not set)')}</code></div>
+      <div style="color:{sa_color};font-size:12px;margin-top:2px">{e(r.service_account_note)}</div>
+    </div>
+  </div>
+</div>
+<p style="text-align:center;color:#9ca3af;font-size:12px">Generated {datetime.now():%Y-%m-%d %H:%M}</p>
+</body></html>"""
+
+
+def build_short_message(r: Report, url: str, sender: str, recipient: str) -> EmailMessage:
+    msg = EmailMessage()
+    msg["Subject"] = f"[Release] {r.app_name} {r.version.new} ({r.package})"
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg.set_content(render_short_text(r, url))
+    msg.add_alternative(render_short_html(r, url), subtype="html")
+    return msg
+
+
+def publish_to_site(r: Report) -> str | None:
+    """Publish the report; return the release page URL, or None if not set up or it failed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import report_site
+    cfg = report_site.load_config(r.package, ROOT)
+    if not (cfg.get("REPORT_SITE_URL") and cfg.get("REPORT_UPLOAD_TOKEN")):
+        return None
+    files = site_files(r)
+    total = sum(p.stat().st_size for p, *_ in files)
+    info(f"Publishing the report to {cfg['REPORT_SITE_URL']} ({len(files)} file(s), {human_size(total)})...")
+    try:
+        res = report_site.publish(cfg, r.version.new, site_payload(r, files),
+                                  [(p, n) for p, n, *_ in files])
+    except report_site.SiteError as exc:
+        info(f"Publishing failed: {exc}")
+        r.warnings.append(f"The report site upload failed ({exc}); this email has the full report instead.")
+        return None
+    info(f"Published: {res.get('release_url') or res.get('url')}")
+    return res.get("release_url") or res.get("url")
+
+
 def _send_starttls(msg: EmailMessage, sender: str, password: str) -> None:
     with smtplib.SMTP(SMTP_HOST, SMTP_STARTTLS_PORT, timeout=SMTP_TIMEOUT) as smtp:
         smtp.ehlo()
@@ -824,6 +946,10 @@ def parse_args() -> argparse.Namespace:
                         "from it and its access to the app is checked). Default: the "
                         "PLAY_SERVICE_ACCOUNT_JSON env var (CI), then service_account_email in "
                         "store/android/listing.json")
+    p.add_argument("--publish-only", action="store_true",
+                   help="publish to the report site and send no email (no Gmail settings needed)")
+    p.add_argument("--full-email", action="store_true",
+                   help="send the full report with attachments, even when the report site is set up")
     p.add_argument("--dry-run", action="store_true",
                    help="change nothing, send nothing; write an HTML preview instead")
     return p.parse_args()
@@ -835,7 +961,7 @@ def main() -> None:
     if args.to:
         env["REPORT_RECIPIENT"] = args.to
     missing = [k for k in ("GMAIL_SENDER", "GMAIL_APP_PASSWORD", "REPORT_RECIPIENT") if not env.get(k)]
-    if missing and not args.dry_run:
+    if missing and not args.dry_run and not args.publish_only:
         fail(f"Missing in .env: {', '.join(missing)}")
 
     package = read_package_name()
@@ -878,12 +1004,29 @@ def main() -> None:
         PREVIEW_PATH.parent.mkdir(parents=True, exist_ok=True)
         PREVIEW_PATH.write_text(render_html(report), encoding="utf-8")
         print(render_text(report))
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import report_site
+        cfg = report_site.load_config(package, ROOT)
+        if cfg.get("REPORT_SITE_URL") and cfg.get("REPORT_UPLOAD_TOKEN") and not args.full_email:
+            files = site_files(report)
+            info(f"[dry-run] Would publish {len(files)} file(s) to {cfg['REPORT_SITE_URL']} "
+                 "and email a short notice with the link.")
         info(f"[dry-run] Nothing sent. HTML preview: {PREVIEW_PATH}")
         return
 
-    message = build_message(report, env["GMAIL_SENDER"], env["REPORT_RECIPIENT"])
-    info(f"Sending report to {env['REPORT_RECIPIENT']} with "
-         f"{len(report.files.attached)} attachment(s)...")
+    if args.publish_only:
+        page = publish_to_site(report)
+        if not page:
+            fail("Not published: the report site isn't set up for this app, or the upload failed.")
+        return
+    page = None if args.full_email else publish_to_site(report)
+    if page:
+        message = build_short_message(report, page, env["GMAIL_SENDER"], env["REPORT_RECIPIENT"])
+        info(f"Sending the short report email with the link to {env['REPORT_RECIPIENT']}...")
+    else:
+        message = build_message(report, env["GMAIL_SENDER"], env["REPORT_RECIPIENT"])
+        info(f"Sending report to {env['REPORT_RECIPIENT']} with "
+             f"{len(report.files.attached)} attachment(s)...")
     send(message, env["GMAIL_SENDER"], env["GMAIL_APP_PASSWORD"])
     info(f"Sent. Version {version.previous} -> {version.new}.")
 

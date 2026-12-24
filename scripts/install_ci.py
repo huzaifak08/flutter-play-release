@@ -13,6 +13,7 @@ Writes:
   tool/release/ci.py                      reads the command, writes the ci-status branch
   tool/release/play_api.py                Play API: status, listing upload, promote
   tool/release/send_release_email.py      release report email (optional Gmail secrets)
+  tool/release/report_site.py             publishes the report to the password-protected site
   tool/cloud/setup.sh                     installs Flutter in a Claude cloud environment
   CLAUDE.md                               the "Google Play releases" section (added or
                                           replaced between markers; the rest is kept)
@@ -105,13 +106,13 @@ def main() -> None:
     write(".github/workflows/android-release.yml", render("android-release.yml"))
     write("docs/RELEASING.md", render("RELEASING.md"))
     write("tool/cloud/setup.sh", render("cloud-setup.sh"))
-    for name in ("ci.py", "play_api.py", "send_release_email.py"):
+    for name in ("ci.py", "play_api.py", "send_release_email.py", "report_site.py"):
         write(f"tool/release/{name}", (SCRIPTS / name).read_text(encoding="utf-8"))
     claude = merge_claude_md(root / "CLAUDE.md", render("CLAUDE-cloud.md"))
 
     print(f"workflow: .github/workflows/android-release.yml (package {package}, "
           f"Flutter {version}, versionCode = run number + {a.version_offset})")
-    print("scripts: tool/release/ci.py, play_api.py, send_release_email.py; tool/cloud/setup.sh")
+    print("scripts: tool/release/ci.py, play_api.py, send_release_email.py, report_site.py; tool/cloud/setup.sh")
     print(f"CLAUDE.md: {claude}")
     print("docs: docs/RELEASING.md")
     others = sorted(p.name for p in (root / ".github/workflows").glob("*.y*ml")

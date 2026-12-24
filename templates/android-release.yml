@@ -125,6 +125,7 @@ jobs:
       CODE: ${{ needs.plan.outputs.code }}
       HAS_PLAY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON != '' }}
       HAS_GMAIL: ${{ secrets.GMAIL_APP_PASSWORD != '' }}
+      HAS_SITE: ${{ secrets.REPORT_UPLOAD_TOKEN != '' }}
     outputs:
       play: ${{ steps.play.outcome }}
       release_url: ${{ steps.ghrelease.outputs.url }}
@@ -258,9 +259,15 @@ jobs:
 
       - name: Email the release report
         id: email
-        if: env.HAS_GMAIL == 'true'
+        if: env.HAS_GMAIL == 'true' || env.HAS_SITE == 'true'
         continue-on-error: true
         env:
+          # Full report goes to the report site (password protected) when these
+          # are set; the email then only carries the link.
+          REPORT_SITE_URL: ${{ secrets.REPORT_SITE_URL }}
+          REPORT_UPLOAD_TOKEN: ${{ secrets.REPORT_UPLOAD_TOKEN }}
+          RELEASE_TRACK: ${{ needs.plan.outputs.track }}
+          GITHUB_RELEASE_URL: ${{ steps.ghrelease.outputs.url }}
           GMAIL_SENDER: ${{ secrets.GMAIL_SENDER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           REPORT_RECIPIENT: ${{ secrets.REPORT_RECIPIENT }}
@@ -269,7 +276,11 @@ jobs:
           PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
         run: |
           pip install --quiet google-api-python-client google-auth || true
-          python tool/release/send_release_email.py --no-bump
+          if [ "$HAS_GMAIL" = "true" ]; then
+            python tool/release/send_release_email.py --no-bump
+          else
+            python tool/release/send_release_email.py --no-bump --publish-only
+          fi
 
       # A release from a working branch (e.g. a Claude cloud session's branch)
       # brings main up to the released code when that's a plain fast-forward.
