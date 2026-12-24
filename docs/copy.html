@@ -1,0 +1,85 @@
+<!doctype html>
+<!--
+  Copy page for the flutter-play-release report email. Email apps don't run
+  scripts, so each copy icon in the email links here instead:
+    copy.html#l=<label>&v=<value>
+  The value is in the # part of the link, which the browser never sends to the
+  server. Nothing is stored, logged or loaded from anywhere else.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Copy</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font-family: Segoe UI, Roboto, Arial, sans-serif; background: #f3f4f6; color: #111827; }
+  main { max-width: 560px; margin: 0 auto; padding: 24px 20px; }
+  .label { font-size: 13px; letter-spacing: 1px; text-transform: uppercase; color: #6b7280; margin: 8px 0 10px; }
+  textarea { box-sizing: border-box; width: 100%; min-height: 3.2em; resize: vertical; font-size: 16px;
+             line-height: 1.5; font-family: inherit; padding: 12px 14px; border: 1px solid #d1d5db; border-radius: 10px;
+             background: #fff; color: inherit; }
+  button { margin-top: 14px; width: 100%; padding: 16px; font-size: 18px; font-weight: 600; border: 0;
+           border-radius: 12px; background: #7c5cff; color: #fff; cursor: pointer; }
+  button.done { background: #16a34a; }
+  .hint { color: #6b7280; font-size: 13px; margin-top: 12px; text-align: center; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #111827; color: #f9fafb; }
+    textarea { background: #1f2937; border-color: #374151; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div class="label" id="label">Copy</div>
+  <textarea id="value" readonly rows="2"></textarea>
+  <button id="copy" type="button">Copy</button>
+  <div class="hint" id="hint">Then go back to the email.</div>
+</main>
+<script>
+  const params = new URLSearchParams(location.hash.slice(1));
+  const label = params.get("l") || "Copy";
+  const value = params.get("v") || "";
+  const box = document.getElementById("value");
+  const button = document.getElementById("copy");
+  document.getElementById("label").textContent = label;
+  document.title = "Copy " + label;
+  box.value = value;
+  box.rows = Math.min(14, Math.max(2, value.split("\n").length + Math.ceil(value.length / 45)));
+  if (!value) {
+    button.disabled = true;
+    document.getElementById("hint").textContent = "Nothing to copy: this link has no value.";
+  }
+
+  function copied() {
+    button.textContent = "Copied ✓";
+    button.classList.add("done");
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(value);
+      copied();
+    } catch (err) {
+      // Older browsers: select the text and use the legacy copy command.
+      box.focus();
+      box.select();
+      box.setSelectionRange(0, value.length);
+      if (document.execCommand && document.execCommand("copy")) {
+        copied();
+      } else {
+        button.textContent = "Text selected: use your phone's Copy";
+      }
+    }
+  }
+
+  button.addEventListener("click", copy);
+  // Some browsers allow copying straight away; if not, the button does it.
+  if (value && navigator.clipboard) {
+    navigator.clipboard.writeText(value).then(copied, () => {});
+  }
+</script>
+</body>
+</html>

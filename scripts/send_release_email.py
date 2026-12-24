@@ -606,12 +606,21 @@ def listing_text(r: Report) -> list[str]:
     return lines
 
 
-# Email apps strip scripts, so a copy button can't write to the clipboard. Instead
-# each important value sits in a box that selects all of it with one tap
-# (user-select: all, where the app supports it), and the clipboard icon on the
-# right shows which values are meant to be copied.
-COPY_ICON = ('<span title="Tap the value to select all of it, then copy" '
-             'style="font-size:15px;color:#9ca3af;cursor:default">&#128203;</span>')
+# Email apps strip scripts, so a button in the email itself can't copy. Each
+# clipboard icon links to a small copy page (docs/copy.html in the skill repo,
+# served by GitHub Pages) with a working Copy button. The value goes in the #
+# part of the link, which browsers never send to the server.
+# COPY_PAGE_URL overrides where the page lives.
+COPY_PAGE_URL = os.environ.get(
+    "COPY_PAGE_URL", "https://huzaifak08.github.io/flutter-play-release/copy.html")
+
+
+def copy_icon(label: str, text: str) -> str:
+    """Clipboard icon linking to the copy page for this value."""
+    from urllib.parse import urlencode, quote
+    link = f"{COPY_PAGE_URL}#{urlencode({'l': label, 'v': text}, quote_via=quote)}"
+    return (f'<a href="{html.escape(link)}" title="Copy {html.escape(label)}" '
+            f'style="text-decoration:none;font-size:16px">&#128203;</a>')
 
 
 def copyable(inner_html: str, block: bool = False) -> str:
@@ -624,14 +633,14 @@ def copyable(inner_html: str, block: bool = False) -> str:
             f'border:1px solid #e5e7eb;border-radius:6px;padding:2px 8px">{inner_html}</span>')
 
 
-def table_row(label: str, value: str, copy: bool = False, bold: bool = False) -> str:
-    """Label | value | copy icon (right-aligned, empty when copy is False)."""
+def table_row(label: str, value: str, copy: str | None = None, bold: bool = False) -> str:
+    """Label | value | copy icon for the text in `copy` (right-aligned; none if empty)."""
     return (f'<tr><td style="padding:6px 16px 6px 0;color:#6b7280;vertical-align:top;'
             f'white-space:nowrap">{html.escape(label)}</td>'
             f'<td style="padding:6px 0;vertical-align:top;{"font-weight:600;" if bold else ""}'
             f'word-break:break-word">{value}</td>'
             f'<td style="padding:6px 0 6px 12px;vertical-align:top;text-align:right;width:24px">'
-            f'{COPY_ICON if copy else ""}</td></tr>')
+            f'{copy_icon(label, copy) if copy else ""}</td></tr>')
 
 
 def listing_html(r: Report, section: str) -> str:
@@ -666,16 +675,16 @@ def listing_html(r: Report, section: str) -> str:
                    f'<td style="font-weight:600;font-size:14px;padding:0">'
                    f'{e(PLAY_LIMITS[key][0])} &nbsp;{counter(key, text)}</td>'
                    f'<td style="text-align:right;padding:0;width:24px">'
-                   f'{COPY_ICON if text else ""}</td></tr></table>'
+                   f'{copy_icon(PLAY_LIMITS[key][0], text) if text else ""}</td></tr></table>'
                    + (copyable(e(text), block=True) if text else
                       '<div style="color:#6b7280;font-size:14px">(empty)</div>'))
     return (f'<h3 {section}>Store listing</h3>'
             f'<table style="border-collapse:collapse;font-size:14px;width:100%">'
-            f'{table_row("Title", title_cell, copy=bool(title))}'
+            f'{table_row("Title", title_cell, copy=title)}'
             f'{table_row("Category", e(l.get("category", "")))}'
             f'{table_row("Tags", tags or "(none)")}'
-            f'{table_row("Contact email", copyable(e(email)) if email else "(not set)", copy=bool(email))}'
-            f'{table_row("Privacy policy", privacy, copy=bool(policy_url))}'
+            f'{table_row("Contact email", copyable(e(email)) if email else "(not set)", copy=email)}'
+            f'{table_row("Privacy policy", privacy, copy=policy_url)}'
             f'{table_row("Release track", track)}'
             f'</table>{blocks}')
 
@@ -684,7 +693,7 @@ def render_html(r: Report) -> str:
     e = html.escape
     icon = {True: ("&#10003;", "#16a34a"), False: ("&#10007;", "#dc2626"), None: ("&#9675;", "#9ca3af")}
 
-    def row(label: str, value: str, copy: bool = False) -> str:
+    def row(label: str, value: str, copy: str | None = None) -> str:
         return table_row(label, value, copy=copy, bold=True)
 
     warnings = "".join(
@@ -721,11 +730,11 @@ def render_html(r: Report) -> str:
   <div style="padding:24px 32px 32px">
     {warnings}
     <table style="border-collapse:collapse;font-size:14px;width:100%">
-      {row("App name", copyable(e(r.app_name)), copy=True)}
-      {row("Package name", copyable(f"<code>{e(r.package)}</code>"), copy=True)}
-      {row("Version", f"{e(r.version.previous)} &rarr; {copyable(e(r.version.new))}", copy=True)}
+      {row("App name", copyable(e(r.app_name)), copy=r.app_name)}
+      {row("Package name", copyable(f"<code>{e(r.package)}</code>"), copy=r.package)}
+      {row("Version", f"{e(r.version.previous)} &rarr; {copyable(e(r.version.new))}", copy=r.version.new)}
       {row("Build number", f"{e(r.version.previous_build)} &rarr; {e(r.version.new_build)}")}
-      {row("Play service account", service_account, copy=bool(r.service_account))}
+      {row("Play service account", service_account, copy=r.service_account)}
     </table>
     {listing_html(r, section)}
     <h3 {section}>{e(r.changelog_title)}</h3>
