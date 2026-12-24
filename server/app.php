@@ -675,11 +675,71 @@ function report_page(array $app, string $version): never
         }
     }
     if ($graphics !== '') {
-        $right .= '<section class="glass"><h2>Store graphics <span class="count">tap to open full size</span></h2>' . $graphics . '</section>';
+        $zip = $base . '/' . rawurlencode($version) . '/graphics.zip';
+        $right .= '<section class="glass"><div class="section-head"><h2>Store graphics <span class="count">tap to open full size</span></h2>'
+            . '<a class="zip" href="' . h($zip) . '">&#8615; Download all (.zip)</a></div>' . $graphics . '</section>';
     }
 
     $out .= '<div class="cols"><div class="col">' . $left . '</div><div class="col">' . $right . '</div></div></main>';
     layout(($r['app_name'] ?? $app['name']) . ' ' . $version, $out);
+}
+
+/**
+ * Every store graphic of a release in one zip: icon, feature graphic,
+ * phone/ and foldable/ screenshots. Written by hand (no zip extension
+ * needed) with stored entries, since PNGs are already compressed.
+ */
+function serve_graphics_zip(array $app, string $version): never
+{
+    if (!valid_version($version)) {
+        not_found();
+    }
+    $r = read_json(release_dir($app, $version) . '/report.json');
+    $dir = release_dir($app, $version) . '/files';
+    $folders = ['icon' => '', 'feature' => '', 'phone' => 'phone/', 'foldable' => 'foldable/'];
+    $entries = [];
+    foreach ((array)($r['files'] ?? []) as $f) {
+        $kind = (string)($f['kind'] ?? '');
+        $name = safe_file_name((string)($f['name'] ?? ''));
+        if (!$name || !isset($folders[$kind]) || !is_file("$dir/$name")) {
+            continue;
+        }
+        $short = preg_replace('/^(phone|foldable)-/', '', $name);
+        $entries[$folders[$kind] . $short] = "$dir/$name";
+    }
+    if (!$entries) {
+        not_found();
+    }
+
+    $t = getdate();
+    $dosTime = ($t['hours'] << 11) | ($t['minutes'] << 5) | intdiv($t['seconds'], 2);
+    $dosDate = (max($t['year'] - 1980, 0) << 9) | ($t['mon'] << 5) | $t['mday'];
+    $parts = [];
+    $central = '';
+    $offset = 0;
+    foreach ($entries as $zipName => $path) {
+        $data = (string)file_get_contents($path);
+        $crc = crc32($data);
+        $size = strlen($data);
+        $local = pack('VvvvvvVVVvv', 0x04034b50, 20, 0x0800, 0, $dosTime, $dosDate, $crc, $size, $size, strlen($zipName), 0) . $zipName;
+        $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 20, 20, 0x0800, 0, $dosTime, $dosDate, $crc, $size, $size,
+            strlen($zipName), 0, 0, 0, 0, 0, $offset) . $zipName;
+        $parts[] = [$local, $path];
+        $offset += strlen($local) + $size;
+    }
+    $end = pack('VvvvvVVv', 0x06054b50, 0, 0, count($entries), count($entries), strlen($central), $offset, 0);
+
+    $download = preg_replace('/[^A-Za-z0-9._+-]+/', '_', ($r['app_name'] ?? $app['name']) . '_' . $version . '_store_graphics') . '.zip';
+    header('Content-Type: application/zip');
+    header('Content-Length: ' . ($offset + strlen($central) + strlen($end)));
+    header('Cache-Control: private, no-store');
+    header('Content-Disposition: attachment; filename="' . $download . '"');
+    foreach ($parts as [$local, $path]) {
+        echo $local;
+        readfile($path);
+    }
+    echo $central, $end;
+    exit;
 }
 
 function serve_file(array $app, string $version, string $name): never
@@ -754,6 +814,9 @@ background:linear-gradient(180deg,#4aa3ff,#0a6cff);box-shadow:inset 0 1px 0 rgba
 .cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;align-items:start}
 .col{display:flex;flex-direction:column;gap:12px;min-width:0}
 section{padding:12px 16px}
+.section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px}.section-head h2{margin:0}
+.zip{flex:none;padding:5px 12px;border-radius:999px;background:var(--glass-2);border:1px solid var(--edge);color:var(--accent);
+text-decoration:none;font-size:12px;font-weight:600;white-space:nowrap}
 .row{display:grid;grid-template-columns:120px minmax(0,1fr) auto;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
 section h2+.row{border-top:0}.label{color:var(--muted);font-size:13px}
 code{font:12.5px/1.4 "SF Mono",Menlo,Consolas,monospace}.note{font-size:12px;margin-top:2px}
@@ -849,6 +912,9 @@ if (!$rest) {
 }
 if (count($rest) === 1) {
     report_page($app, $rest[0]);
+}
+if (count($rest) === 2 && $rest[1] === 'graphics.zip') {
+    serve_graphics_zip($app, $rest[0]);
 }
 if (count($rest) === 3 && $rest[1] === 'file') {
     serve_file($app, $rest[0], $rest[2]);
